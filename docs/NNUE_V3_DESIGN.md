@@ -125,3 +125,33 @@ Judge by: val loss (same val set), **M2** (error vs held-out Suisho11
 100k-node scores, `data/teacher_out/val_value`), then value-only gates vs the
 3252 pair at 5k and 20k nodes (and timed, if time allows). Measure NPS for any
 candidate.
+
+## 8. Round-1 results (2026-09-19) — v3 parked at parity
+
+Both runs used the exact sup2 recipe: same 280 shards, seed and 400k steps. The
+sup2 value net (the 3252 value net) is therefore the v1 control.
+
+| net | val loss | M2 ce_score | M2 mse_ev | gate @5k (400 pairs) | gate @20k (400 pairs) |
+|---|---|---|---|---|---|
+| sup2 (v1, control) | 0.5751 | 0.71891 | 0.01681 | — | — |
+| v3h (hand9) | 0.5756 | 0.71545 | 0.01672 | 46.3% (≈ −26) | 49.4% (≈ −4) |
+| v3k (k3k3) | 0.5749 | 0.71537 | 0.01667 | 51.1% (≈ +8) | 49.3% (≈ −5) |
+
+Gates are value-only: B = v3 value + 3252 policy, A = the 3252 pair, SPRT
+[0, 10]. All four were undecided at 400 pairs, and none shows a gain.
+
+- Layer stacks fit the deep teacher a little better (M2 −0.0035, about the
+  sup1→sup2 step), but that doesn't turn into playing strength. v2's value
+  net showed the same pattern. A small M2 gain doesn't predict gate results.
+- Quantization is fine: mean WDL max|diff| is 0.0096 (v3h) and 0.0093 (v3k),
+  vs 0.0088 for sup2.
+- Cost: 3–4% more value-eval time. M1 later measured about +200 Elo per node
+  doubling, so this costs a few Elo in timed play.
+- k3k3 puts 70–96% of positions into one stack. hand9 is balanced. Neither
+  selector mattered.
+
+**Verdict:** v3 is kept in the repo (header-version dispatch, v1 unaffected)
+but not promoted. The same day's search measurements explain why net work
+now has low leverage. `LeafMateDepth` 5 → 3 is worth +107 to +144 Elo timed,
+and with it the nets are about 85–90% of per-node cost. So speed (smaller or
+faster nets) is the better lever. See HANDOFF §4b.
