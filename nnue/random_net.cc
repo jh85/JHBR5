@@ -173,6 +173,57 @@ bool WriteRandomValueNetV2(const std::string& path, int l1, uint64_t seed,
   return w.Write(path, h, err);
 }
 
+bool WriteRandomValueNetV3(const std::string& path, int l1, int l2, int l3,
+                           int stack_fn, uint64_t seed, std::string* err) {
+  SplitMix64 rng{seed};
+  const size_t L1 = static_cast<size_t>(l1);
+  const size_t half3 = 3 * L1 / 2;
+  const size_t S = kStacks, L2 = static_cast<size_t>(l2), L3 = static_cast<size_t>(l3);
+  std::vector<int8_t> a_w(static_cast<size_t>(kGroupAInputs) * L1);
+  std::vector<int16_t> a_b(L1);
+  std::vector<int8_t> b_w(static_cast<size_t>(kGroupBInputs) * L1);
+  std::vector<int16_t> b_b(L1);
+  std::vector<int16_t> l2_w(S * L2 * half3);
+  std::vector<int16_t> l2_b(S * L2);
+  std::vector<float> l3_w(S * L3 * L2), l3_b(S * L3);
+  std::vector<float> l4_w(S * 3 * L3), l4_b(S * 3);
+  std::vector<int16_t> pst(static_cast<size_t>(kGroupBInputs) * 3);
+  Fill(a_w, rng, -6, 6);
+  Fill(a_b, rng, 0, 64);
+  Fill(b_w, rng, -6, 6);
+  Fill(b_b, rng, 0, 64);
+  Fill(l2_w, rng, -200, 200);  // same dot headroom as v1 (same L2 input width)
+  Fill(l2_b, rng, -100, 100);
+  FillF(l3_w, rng, -0.3f, 0.3f);
+  FillF(l3_b, rng, -0.3f, 0.3f);
+  FillF(l4_w, rng, -0.3f, 0.3f);
+  FillF(l4_b, rng, -0.3f, 0.3f);
+  Fill(pst, rng, -8, 8);
+
+  NetWriter w;
+  w.AddTensor("a_w", DType::kI8, {kGroupAInputs, L1}, a_w.data());
+  w.AddTensor("a_b", DType::kI16, {L1}, a_b.data());
+  w.AddTensor("b_w", DType::kI8, {kGroupBInputs, L1}, b_w.data());
+  w.AddTensor("b_b", DType::kI16, {L1}, b_b.data());
+  w.AddTensor("l2_w", DType::kI16, {S * L2, half3}, l2_w.data());
+  w.AddTensor("l2_b", DType::kI16, {S * L2}, l2_b.data());
+  w.AddTensor("l3_w", DType::kF32, {S, L3, L2}, l3_w.data());
+  w.AddTensor("l3_b", DType::kF32, {S, L3}, l3_b.data());
+  w.AddTensor("l4_w", DType::kF32, {S, 3, L3}, l4_w.data());
+  w.AddTensor("l4_b", DType::kF32, {S, 3}, l4_b.data());
+  w.AddTensor("pst", DType::kI16, {kGroupBInputs, 3}, pst.data());
+
+  NetHeader h = BaseHeader(kNetKindValue);
+  h.version = kNetVersion3;
+  h.n_stacks = kStacks;
+  h.stack_fn = static_cast<uint16_t>(stack_fn);
+  h.l1[0] = h.l1[1] = h.l1[2] = static_cast<uint32_t>(l1);
+  h.l2 = static_cast<uint32_t>(l2);
+  h.l3 = static_cast<uint32_t>(l3);
+  h.qb = 256;
+  return w.Write(path, h, err);
+}
+
 bool WriteRandomPolicyNetV2(const std::string& path, int l1, bool see_doubling,
                             uint64_t seed, std::string* err) {
   SplitMix64 rng{seed ^ 0x5eedULL};

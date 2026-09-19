@@ -65,7 +65,7 @@ class BatchReader {
  public:
   BatchReader(std::vector<std::string> paths, int batch_size, int shuffle_buffer,
               uint64_t seed, bool require_dist, bool see, bool loop, bool move_fallback,
-              int arch)
+              int arch, int stack_fn)
       : paths_(std::move(paths)),
         batch_size_(batch_size),
         shuffle_buffer_(std::max(shuffle_buffer, batch_size)),
@@ -74,10 +74,12 @@ class BatchReader {
         see_(see),
         loop_(loop),
         move_fallback_(move_fallback),
-        arch_(arch) {
+        arch_(arch),
+        stack_fn_(stack_fn) {
     EnsureInit();
     if (paths_.empty()) throw std::invalid_argument("no shard paths");
-    if (arch_ != 1 && arch_ != 2) throw std::invalid_argument("arch must be 1 or 2");
+    if (arch_ < 1 || arch_ > 3) throw std::invalid_argument("arch must be 1, 2 or 3");
+    if (arch_ == 3 && !nnue::ValidStackFn(stack_fn_)) throw std::invalid_argument("bad stack_fn");
   }
 
   py::object Next() {
@@ -163,7 +165,7 @@ class BatchReader {
     std::vector<int64_t> a_us_kp, a_them_kp;
     std::vector<int64_t> mv_bucket, mv_off{0};
     std::vector<float> mv_visits, score(n), result(n);
-    std::vector<int32_t> ply(n), n_moves(n), phase(n);
+    std::vector<int32_t> ply(n), n_moves(n), phase(n), stack(n);
     std::vector<uint8_t> has_dist(n);
     nnue::FeatureList<nnue::kMaxActiveA> fa;
     nnue::FeatureList<nnue::kMaxActiveB> fb;
@@ -201,6 +203,8 @@ class BatchReader {
             a_them_kp.push_back(nnue::KPrelIndex(fa.idx[f]));
           }
           a_them_off.push_back(static_cast<int64_t>(a_them.size()));
+          // arch 3 (docs/NNUE_V3_DESIGN.md): v1 inputs + the layer-stack index.
+          if (arch_ == 3) stack[i] = nnue::StackBucket(board, stack_fn_);
         }
         nnue::GroupBFeatures(board, &fb);
         b.insert(b.end(), fb.idx, fb.idx + fb.n);
@@ -248,11 +252,12 @@ class BatchReader {
     d["a_us_off"] = Vec(a_us_off);
     d["a_them_idx"] = Vec(a_them);
     d["a_them_off"] = Vec(a_them_off);
-    if (arch_ == 1) {
+    if (arch_ == 2) {
+      d["phase"] = Vec(phase);
+    } else {
       d["a_us_kp"] = Vec(a_us_kp);
       d["a_them_kp"] = Vec(a_them_kp);
-    } else {
-      d["phase"] = Vec(phase);
+      if (arch_ == 3) d["stack"] = Vec(stack);
     }
     d["b_idx"] = Vec(b);
     d["b_off"] = Vec(b_off);
@@ -278,6 +283,7 @@ class BatchReader {
   bool loop_;
   bool move_fallback_;
   int arch_;
+  int stack_fn_;
   std::vector<data::RecordReader> readers_;
   std::vector<bool> live_;
   size_t next_slot_ = 0;
@@ -336,10 +342,18 @@ nnue::DType DTypeOf(const py::array& a) {
 
 void WriteNet(const std::string& path, int kind, const std::vector<uint32_t>& l1, int l2,
               int l3, int qa, int qb, int q_pst, bool see, const py::dict& tensors,
-              int version, int n_phase) {
+              int version, int n_phase, int n_stacks, int stack_fn) {
   EnsureInit();
-  if (version != 1 && version != nnue::kNetVersion2) {
-    throw std::invalid_argument("version must be 1 or 2");
+  if (version != 1 && version != nnue::kNetVersion2 && version != nnue::kNetVersion3) {
+    throw std::invalid_argument("version must be 1, 2 or 3");
+  }
+  if (version == nnue::kNetVersion3) {
+    if (kind != nnue::kNetKindValue) throw std::invalid_argument("v3 is value-only");
+    if (n_stacks != nnue::kStacks || !nnue::ValidStackFn(stack_fn) || n_phase != 0) {
+      throw std::invalid_argument("v3 value nets require n_stacks == 9, stack_fn in {1, 2}, n_phase == 0");
+    }
+  } else if (n_stacks != 0 || stack_fn != 0) {
+    throw std::invalid_argument("n_stacks/stack_fn are v3-only");
   }
   if (version == nnue::kNetVersion2) {
     if (kind == nnue::kNetKindValue && n_phase != nnue::kPhaseBuckets) {
@@ -370,6 +384,11 @@ void WriteNet(const std::string& path, int kind, const std::vector<uint32_t>& l1
   if (version == nnue::kNetVersion2) {
     h.version = nnue::kNetVersion2;
     h.n_phase = static_cast<uint16_t>(n_phase);
+  }
+  if (version == nnue::kNetVersion3) {  // v1 feature set id (same inputs)
+    h.version = nnue::kNetVersion3;
+    h.n_stacks = static_cast<uint16_t>(n_stacks);
+    h.stack_fn = static_cast<uint16_t>(stack_fn);
   }
   for (size_t k = 0; k < l1.size() && k < 4; ++k) h.l1[k] = l1[k];
   h.l2 = static_cast<uint32_t>(l2);
@@ -410,6 +429,9 @@ PYBIND11_MODULE(jhbr5, m) {
   m.attr("PHASE_BUCKETS") = nnue::kPhaseBuckets;
   m.attr("VALUE2_L2") = nnue::kValue2L2;
   m.attr("MAX_ACTIVE_POLICY2") = nnue::kMaxActivePolicy2;
+  m.attr("STACKS") = nnue::kStacks;
+  m.attr("STACK_FN_K3K3") = nnue::kStackFnK3K3;
+  m.attr("STACK_FN_HAND9") = nnue::kStackFnHand9;
   m.attr("NET_KIND_VALUE") = nnue::kNetKindValue;
   m.attr("NET_KIND_POLICY") = nnue::kNetKindPolicy;
   m.attr("MAX_LEGAL_MOVES") = lczero::kMaxLegalMoves;
@@ -426,6 +448,11 @@ PYBIND11_MODULE(jhbr5, m) {
   m.def("phase_bucket", [](const std::string& sfen) {
     return nnue::PhaseBucket(BoardFromSfen(sfen));
   }, "Material phase bucket in [0, PHASE_BUCKETS) for an sfen");
+  m.def("stack_bucket", [](const std::string& sfen, int stack_fn) {
+    if (!nnue::ValidStackFn(stack_fn)) throw std::invalid_argument("bad stack_fn");
+    return nnue::StackBucket(BoardFromSfen(sfen), stack_fn);
+  }, py::arg("sfen"), py::arg("stack_fn") = 1,
+     "v3 layer-stack index in [0, STACKS) for an sfen (1 = k3k3 king rank bands, 2 = hand9)");
   m.def("kprel_index", [](py::array_t<int64_t> idx) {
     auto r = idx.unchecked<1>();
     py::array_t<int64_t> out(r.shape(0));
@@ -435,7 +462,7 @@ PYBIND11_MODULE(jhbr5, m) {
   }, "King-relative factoriser index for group-A feature indices (training only)");
   m.def("bucket_table_id", [](bool see) { return nnue::BucketTableId(see); }, py::arg("see") = true);
 
-  m.def("value_features", [](const std::string& sfen, int arch) -> py::tuple {
+  m.def("value_features", [](const std::string& sfen, int arch, int stack_fn) -> py::tuple {
     ShogiBoard b = BoardFromSfen(sfen);
     nnue::FeatureList<nnue::kMaxActiveA> a1, a2;
     nnue::FeatureList<nnue::kMaxActiveB> fb;
@@ -445,13 +472,18 @@ PYBIND11_MODULE(jhbr5, m) {
       nnue::GroupBFeatures(b, &fb);
       return py::make_tuple(ToArray(a1), ToArray(a2), ToArray(fb), nnue::PhaseBucket(b));
     }
-    if (arch != 1) throw std::invalid_argument("arch must be 1 or 2");
+    if (arch != 1 && arch != 3) throw std::invalid_argument("arch must be 1, 2 or 3");
     nnue::GroupAFeatures(b, b.side_to_move(), &a1);
     nnue::GroupAFeatures(b, ~b.side_to_move(), &a2);
     nnue::GroupBFeatures(b, &fb);
+    if (arch == 3) {
+      if (!nnue::ValidStackFn(stack_fn)) throw std::invalid_argument("bad stack_fn");
+      return py::make_tuple(ToArray(a1), ToArray(a2), ToArray(fb), nnue::StackBucket(b, stack_fn));
+    }
     return py::make_tuple(ToArray(a1), ToArray(a2), ToArray(fb));
-  }, py::arg("sfen"), py::arg("arch") = 1,
-     "arch=1: (group A stm, group A opp, group B); arch=2: same with v2 indices, plus phase bucket");
+  }, py::arg("sfen"), py::arg("arch") = 1, py::arg("stack_fn") = 1,
+     "arch=1: (group A stm, group A opp, group B); arch=2: same with v2 indices, plus phase bucket; "
+     "arch=3: v1 indices plus the layer-stack index");
   m.def("policy_features", [](const std::string& sfen, int arch) {
     ShogiBoard b = BoardFromSfen(sfen);
     if (arch == 2) {
@@ -502,13 +534,15 @@ PYBIND11_MODULE(jhbr5, m) {
   m.def("write_net", &WriteNet, py::arg("path"), py::arg("kind"), py::arg("l1"), py::arg("l2"),
         py::arg("l3"), py::arg("qa"), py::arg("qb"), py::arg("q_pst"), py::arg("see"),
         py::arg("tensors"), py::arg("version") = 1, py::arg("n_phase") = 0,
+        py::arg("n_stacks") = 0, py::arg("stack_fn") = 0,
         "Write a JHBR5 .nn file (header fields + dict of name -> numpy array)");
 
   py::class_<BatchReader>(m, "BatchReader")
-      .def(py::init<std::vector<std::string>, int, int, uint64_t, bool, bool, bool, bool, int>(),
+      .def(py::init<std::vector<std::string>, int, int, uint64_t, bool, bool, bool, bool, int, int>(),
            py::arg("paths"), py::arg("batch_size"), py::arg("shuffle_buffer") = 100000,
            py::arg("seed") = 1, py::arg("require_dist") = false, py::arg("see") = true,
-           py::arg("loop") = false, py::arg("move_fallback") = false, py::arg("arch") = 1)
+           py::arg("loop") = false, py::arg("move_fallback") = false, py::arg("arch") = 1,
+           py::arg("stack_fn") = 1)
       .def("next", &BatchReader::Next, "Next batch as a dict of numpy arrays, or None")
       .def_property_readonly("records_read", &BatchReader::records_read);
 

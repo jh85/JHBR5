@@ -19,6 +19,7 @@ namespace jhbr5::nnue {
 constexpr char kNetMagic[8] = {'J', 'H', 'B', 'R', '5', 'N', 'N', '\0'};
 constexpr uint32_t kNetVersion = 1;
 constexpr uint32_t kNetVersion2 = 2;  // v2 architecture (docs/NNUE_V2_DESIGN.md)
+constexpr uint32_t kNetVersion3 = 3;  // v3 architecture (docs/NNUE_V3_DESIGN.md)
 constexpr uint32_t kNetKindValue = 1;
 constexpr uint32_t kNetKindPolicy = 2;
 
@@ -42,7 +43,9 @@ struct NetHeader {
   uint32_t payload_crc32c;
   uint32_t header_crc32c;
   uint16_t n_phase;      // v2 value nets: phase buckets (8); 0 for v1 and policy
-  uint8_t reserved[174];
+  uint16_t n_stacks;     // v3 value nets: layer stacks (9); 0 otherwise
+  uint16_t stack_fn;     // v3 value nets: stack selector id (1 = k3k3); 0 otherwise
+  uint8_t reserved[170];
 };
 static_assert(sizeof(NetHeader) == 256, "NetHeader must be 256 bytes");
 

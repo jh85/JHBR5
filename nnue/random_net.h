@@ -19,4 +19,9 @@ bool WriteRandomValueNetV2(const std::string& path, int l1, uint64_t seed,
 bool WriteRandomPolicyNetV2(const std::string& path, int l1, bool see_doubling,
                             uint64_t seed, std::string* err);
 
+// v3 architecture (docs/NNUE_V3_DESIGN.md): version=3 header, v1 inputs,
+// kStacks layer stacks with head widths l2/l3 (16, 32 or 64).
+bool WriteRandomValueNetV3(const std::string& path, int l1, int l2, int l3,
+                           int stack_fn, uint64_t seed, std::string* err);
+
 }  // namespace jhbr5::nnue

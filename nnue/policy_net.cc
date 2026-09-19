@@ -20,6 +20,10 @@ bool PolicyNet::Load(const std::string& path, std::string* err) {
     return false;
   }
   version_ = static_cast<int>(h.version);
+  if (version_ == static_cast<int>(kNetVersion3)) {
+    *err = path + ": v3 is a value-net-only architecture";
+    return false;
+  }
   return version_ == 2 ? LoadV2(path, err) : LoadV1(path, err);
 }
 

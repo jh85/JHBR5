@@ -79,6 +79,15 @@ void Policy2Features(const ShogiBoard& board,
 // board and hands, phase = min(units * kPhaseBuckets / 105, kPhaseBuckets - 1).
 int PhaseBucket(const ShogiBoard& board);
 
+// ---------------------------------------------------------------------------
+// Architecture v3 (docs/NNUE_V3_DESIGN.md §2): layer-stack index in
+// [0, kStacks) selected by `stack_fn`:
+//   kStackFnK3K3:  (own_rank / 3) * 3 + opp_rank / 3, stm-relative, each
+//                  king's home rank = 8 (YaneuraOu king3_by_king3_bucket)
+//   kStackFnHand9: min(total pieces in both hands / 2, 8)
+// ---------------------------------------------------------------------------
+int StackBucket(const ShogiBoard& board, int stack_fn);
+
 // Squares attacked by at least one piece of colour c (current occupancy).
 Bitboard AttackedSquares(const ShogiBoard& board, Color c);
 

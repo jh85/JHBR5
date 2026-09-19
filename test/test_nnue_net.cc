@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "nnue/evaluator.h"
@@ -273,6 +274,82 @@ int main(int argc, char** argv) {
         Fail("v2 regression value", e.sfen);
       }
     }
+  }
+
+  // 6. v3 architecture (docs/NNUE_V3_DESIGN.md): v1 inputs, layer-stack value
+  // head, paired with the v1 policy net; both selectors and two head widths.
+  for (const auto& cfg : {std::make_tuple(16, 32, nnue::kStackFnK3K3),
+                          std::make_tuple(32, 64, nnue::kStackFnHand9)}) {
+    const auto [l2, l3, fn] = cfg;
+    const std::string tag = "v3(" + std::to_string(l2) + "," + std::to_string(l3) + ",fn" +
+                            std::to_string(fn) + ") ";
+    const std::string v3path = tmp + "/jhbr5_test_value_v3.nn";
+    if (!nnue::WriteRandomValueNetV3(v3path, 256, l2, l3, fn, 1, &err)) {
+      std::printf("FAIL write v3 net: %s\n", err.c_str());
+      return 1;
+    }
+    nnue::NetworkSet nets3;
+    if (!nets3.Load(v3path, ppath, &err)) {
+      std::printf("FAIL load v3 nets: %s\n", err.c_str());
+      return 1;
+    }
+    // 6a. Scalar vs ISA; WDL is a distribution.
+    std::vector<nnue::Wdl> ref3_wdl;
+    bool stacks_seen[nnue::kStacks] = {};
+    for (const ShogiBoard& b : boards) {
+      simd::force_scalar = true;
+      nnue::Evaluator es(nets3);
+      const nnue::Wdl ws = es.Evaluate(b);
+      simd::force_scalar = false;
+      nnue::Evaluator ev(nets3);
+      const nnue::Wdl wv = ev.Evaluate(b);
+      if (!SameWdl(ws, wv)) Fail((tag + "scalar/isa wdl").c_str(), b.ToSfen());
+      const float sum = wv.win + wv.draw + wv.loss;
+      if (!(std::fabs(sum - 1.0f) < 1e-5f) || wv.win < 0 || wv.draw < 0 || wv.loss < 0) {
+        Fail((tag + "wdl distribution").c_str(), b.ToSfen());
+      }
+      stacks_seen[nnue::StackBucket(b, fn)] = true;
+      ref3_wdl.push_back(wv);
+    }
+    int n_seen = 0;
+    for (bool s : stacks_seen) n_seen += s;
+    if (n_seen < 2) Fail((tag + "stack coverage").c_str(), std::to_string(n_seen));
+    // 6b. Finny caching along random walks == fresh evaluation at every step.
+    {
+      nnue::Evaluator cached(nets3);
+      Rng rng{11};
+      int steps = 0;
+      for (ShogiBoard b : boards) {
+        for (int ply = 0; ply < 12; ++ply) {
+          const nnue::Wdl wc = cached.Evaluate(b);
+          nnue::Evaluator fresh(nets3);
+          if (!SameWdl(wc, fresh.Evaluate(b))) Fail((tag + "finny == scratch").c_str(), b.ToSfen());
+          ++steps;
+          MoveList moves = b.GenerateLegalMoves();
+          if (moves.empty()) break;
+          b.DoMove(moves[static_cast<int>(rng.Next() % moves.size())]);
+        }
+      }
+      std::printf("%sfinny walk: %d evaluations, %d stacks seen\n", tag.c_str(), steps, n_seen);
+    }
+    // 6c. Determinism, and v1/v2/v3 coexistence (interleaved evaluators).
+    {
+      nnue::Evaluator ev1(nets), ev2(nets2), ev3(nets3);
+      for (size_t i = 0; i < boards.size(); ++i) {
+        if (!SameWdl(ev3.Evaluate(boards[i]), ref3_wdl[i])) Fail((tag + "determinism").c_str(), boards[i].ToSfen());
+        if (!SameWdl(ev2.Evaluate(boards[i]), ref2_wdl[i])) Fail("v2 interleaved with v3", boards[i].ToSfen());
+        if (!SameWdl(ev1.Evaluate(boards[i]), ref_wdl[i])) Fail("v1 interleaved with v3", boards[i].ToSfen());
+      }
+    }
+    std::remove(v3path.c_str());
+  }
+  // 6d. A v3 file is rejected as a policy net.
+  {
+    const std::string v3path = tmp + "/jhbr5_test_value_v3.nn";
+    if (!nnue::WriteRandomValueNetV3(v3path, 256, 16, 32, nnue::kStackFnK3K3, 1, &err)) return 1;
+    nnue::NetworkSet bad;
+    if (bad.Load(v3path, v3path, &err)) Fail("v3 file accepted as policy net");
+    std::remove(v3path.c_str());
   }
 
   std::remove(v2path.c_str());

@@ -77,10 +77,33 @@ int main(int argc, char** argv) {
     }
   }
 
+  // v3: hand-checked layer-stack indices (k3k3 == YaneuraOu king3_by_king3_bucket).
+  {
+    struct Case { const char* sfen; int k3k3, hand9; };
+    static const Case kCases[] = {
+        {"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1", 8, 0},
+        {"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1", 8, 0},
+        {"4k4/9/9/9/4K4/9/9/9/9 b 2P2p3g 1", 5, 3},  // own king mid-board, theirs home
+        {"4k4/9/9/9/4K4/9/9/9/9 w - 1", 7, 0},       // stm (white) home, black king mid
+        {"9/9/9/9/9/9/4k4/9/4K4 b - 1", 6, 0},       // their king deep in our camp
+        {"4K4/9/9/9/9/9/9/9/4k4 b 18P 1", 0, 8},      // both kings entered; hand capped
+    };
+    for (const Case& c : kCases) {
+      lczero::ShogiBoard b;
+      if (!b.SetFromSfen(c.sfen)) {
+        Fail("stack case sfen", c.sfen);
+        continue;
+      }
+      if (StackBucket(b, kStackFnK3K3) != c.k3k3) Fail("stack k3k3 case", c.sfen);
+      if (StackBucket(b, kStackFnHand9) != c.hand9) Fail("stack hand9 case", c.sfen);
+    }
+  }
+
   std::ifstream in(argv[1]);
   std::string line;
   int positions = 0, max_b = 0, max_p = 0, max_p2 = 0;
   long phase_hist[kPhaseBuckets] = {};
+  long stack_hist[2][kStacks] = {};
   // SEE picks the lowest-square attacker among equal piece types, which is not
   // frame invariant when two same-type pieces attack the target and x-rays
   // differ (Stockfish and Monty share this property). Such cases are counted
@@ -176,6 +199,18 @@ int main(int argc, char** argv) {
     if (PhaseBucket(flipped) != ph) Fail("phase flip invariance", sfen);
     ++phase_hist[ph < 0 || ph >= kPhaseBuckets ? 0 : ph];
 
+    // v3 layer stacks: in range and invariant under the colour flip (both
+    // selectors are stm-relative / colour-symmetric).
+    for (int fn : {kStackFnK3K3, kStackFnHand9}) {
+      const int sb = StackBucket(board, fn);
+      if (sb < 0 || sb >= kStacks) {
+        Fail("stack range", sfen);
+        continue;
+      }
+      if (StackBucket(flipped, fn) != sb) Fail("stack flip invariance", sfen);
+      ++stack_hist[fn - 1][sb];
+    }
+
     // Buckets: unique over legal moves, in range, flip invariant (incl. SEE).
     MoveList moves = board.GenerateLegalMoves();
     std::vector<int> buckets;
@@ -200,6 +235,10 @@ int main(int argc, char** argv) {
   std::printf("test_nnue_features: %d positions, max active B=%d P=%d P2=%d, phases [",
               positions, max_b, max_p, max_p2);
   for (int i = 0; i < kPhaseBuckets; ++i) std::printf("%s%ld", i ? " " : "", phase_hist[i]);
+  for (int fn = 0; fn < 2; ++fn) {
+    std::printf("], stacks(fn %d) [", fn + 1);
+    for (int i = 0; i < kStacks; ++i) std::printf("%s%ld", i ? " " : "", stack_hist[fn][i]);
+  }
   std::printf("], see frame mismatches %ld/%ld, %s\n",
               see_mismatch, see_checked, failures ? "FAILED" : "ok");
   return failures ? 1 : 0;

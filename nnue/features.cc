@@ -412,4 +412,25 @@ int PhaseBucket(const ShogiBoard& board) {
   return phase < kPhaseBuckets ? phase : kPhaseBuckets - 1;
 }
 
+// ---------------------------------------------------------------------------
+// Architecture v3 (docs/NNUE_V3_DESIGN.md §2). Identical partition to
+// YaneuraOu's king3_by_king3_bucket: rank 0 is BLACK's far rank in both.
+// ---------------------------------------------------------------------------
+
+int StackBucket(const ShogiBoard& board, int stack_fn) {
+  if (stack_fn == kStackFnHand9) {
+    int pieces = 0;
+    for (Color c : {BLACK, WHITE}) {
+      const lczero::Hand hand = board.hand(c);
+      for (int h = 0; h < kHandKinds; ++h) pieces += hand.Count(HandKindType(h));
+    }
+    return pieces / 2 < kStacks - 1 ? pieces / 2 : kStacks - 1;
+  }
+  const Color stm = board.side_to_move();
+  const Square theirs = board.king_square(~stm);
+  const int own = KingFrameSq(board, stm) % 9;                      // home rank 8
+  const int opp = 8 - (theirs.IsValid() ? FrameSq(stm, theirs) : 0) % 9;  // home rank 8
+  return (own / 3) * 3 + opp / 3;
+}
+
 }  // namespace jhbr5::nnue

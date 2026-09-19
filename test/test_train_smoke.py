@@ -50,10 +50,12 @@ out = os.path.join(args.tmp, "jhbr5_smoke_run")
 common = ["--shards", shard, "--batch-size", "64", "--steps", "6", "--workers", "0", "--device", "cpu",
           "--out", out, "--log-every", "3", "--save-every", "1000", "--shuffle-buffer", "256"]
 runs = [("value", "v1", "256", "smoke_value.nn"), ("policy", "v1", "512", "smoke_policy.nn"),
-        ("value", "v2", "256", "smoke_value2.nn"), ("policy", "v2", "512", "smoke_policy2.nn")]
+        ("value", "v2", "256", "smoke_value2.nn"), ("policy", "v2", "512", "smoke_policy2.nn"),
+        ("value", "v3", "256", "smoke_value3.nn")]
 for net, arch, l1, nn in runs:
+    extra = ["--stack-fn", "2", "--v3-l2", "32"] if arch == "v3" else []
     r = subprocess.run([sys.executable, os.path.join(train_dir, "train.py"), "--net", net, "--arch", arch,
-                        "--l1", l1, "--export", os.path.join(args.tmp, nn)] + common,
+                        "--l1", l1, "--export", os.path.join(args.tmp, nn)] + common + extra,
                        env=env, capture_output=True, text=True)
     print(r.stdout[-800:])
     if r.returncode != 0:
@@ -61,7 +63,8 @@ for net, arch, l1, nn in runs:
         print("FAIL train", net, arch)
         sys.exit(1)
 ok = True
-for arch, vnn, pnn in [("v1", "smoke_value.nn", "smoke_policy.nn"), ("v2", "smoke_value2.nn", "smoke_policy2.nn")]:
+for arch, vnn, pnn in [("v1", "smoke_value.nn", "smoke_policy.nn"), ("v2", "smoke_value2.nn", "smoke_policy2.nn"),
+                       ("v3", "smoke_value3.nn", "smoke_policy.nn")]:
     r = subprocess.run([args.eval, os.path.join(args.tmp, vnn), os.path.join(args.tmp, pnn),
                         args.sfens], capture_output=True, text=True)
     good = r.returncode == 0 and r.stdout.count("\nE\n") >= 50

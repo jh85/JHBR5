@@ -18,6 +18,10 @@ Architecture v2 (docs/NNUE_V2_DESIGN.md, selected per net by --arch v2):
           h = y1 + screlu(L3(y1)); z = L4_w[phase] @ h + L4_b[phase] + pst[active_b]
   policy: v2 input mapping; hl = clamp(acc,0,1)^2 (full width); readout unchanged
 
+Architecture v3 (docs/NNUE_V3_DESIGN.md, --arch v3): value only. v1 inputs and
+activation; the head (L2, L3, L4) is replicated into STACKS layer stacks and
+batch['stack'] (computed by the engine's StackBucket) selects one per sample.
+
 Every feature index and move bucket comes from the engine through the `jhbr5`
 module; this file contains no mapping arithmetic.
 """
@@ -125,6 +129,46 @@ class ValueNet(nn.Module):
                 sl = slice(start, min(start + 16384, w.shape[0]))
                 w[sl] += kp[kp_idx[sl].to(kp.device)].to(w.device)
         return w.clamp(-QA_CLIP, QA_CLIP)
+
+
+class ValueNetV3(ValueNet):
+    """v3 value net (docs/NNUE_V3_DESIGN.md §3): the v1 feature transformer
+    (factorisers included) and a layer-stack head. All stacks start as copies
+    of one initialisation. Every stack's outputs are computed with one matmul
+    per layer and the sample's stack is gathered (no per-sample weight gathers)."""
+
+    def __init__(self, l1=1024, l2=16, l3=32, stack_fn=1, factorise=True, sparse=False):
+        super().__init__(l1, factorise, sparse)
+        self.l2_dim, self.l3_dim, self.stack_fn = l2, l3, stack_fn
+        s = jhbr5.STACKS
+        del self.l3, self.l4
+        base2 = nn.Linear(3 * l1 // 2, l2)
+        base3 = nn.Linear(l2, l3)
+        base4 = nn.Linear(l3, 3)
+        self.l2 = nn.Linear(3 * l1 // 2, s * l2)
+        with torch.no_grad():
+            self.l2.weight.copy_(base2.weight.repeat(s, 1))
+            self.l2.bias.copy_(base2.bias.repeat(s))
+        self.l3_w = nn.Parameter(base3.weight.detach().repeat(s, 1, 1))     # [S, l3, l2]
+        self.l3_b = nn.Parameter(base3.bias.detach().repeat(s, 1))          # [S, l3]
+        self.l4_w = nn.Parameter(base4.weight.detach().repeat(s, 1, 1))     # [S, 3, l3]
+        self.l4_b = nn.Parameter(base4.bias.detach().repeat(s, 1))          # [S, 3]
+
+    def forward(self, batch):
+        acc_us = self.group_a(batch["a_us_idx"], batch["a_us_off"], batch.get("a_us_kp"))
+        acc_them = self.group_a(batch["a_them_idx"], batch["a_them_off"], batch.get("a_them_kp"))
+        acc_b = self.b(batch["b_idx"], batch["b_off"])
+        h = torch.cat([pairwise(acc_us), pairwise(acc_them), pairwise(acc_b)], dim=1)
+        n = h.shape[0]
+        s = jhbr5.STACKS
+        st = batch["stack"].long()
+        rows = torch.arange(n, device=h.device)
+        x = self.l2(h).view(n, s, self.l2_dim)[rows, st]                                   # [n, l2]
+        y = (screlu(x) @ self.l3_w.reshape(s * self.l3_dim, self.l2_dim).t()).view(n, s, self.l3_dim)[rows, st]
+        y = y + self.l3_b[st]
+        z = (screlu(y) @ self.l4_w.reshape(s * 3, self.l3_dim).t()).view(n, s, 3)[rows, st]
+        z = z + self.l4_b[st]
+        return z + self.pst(batch["b_idx"], batch["b_off"])  # logits in order W, D, L
 
 
 class ValueNetV2(nn.Module):

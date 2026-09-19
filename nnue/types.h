@@ -146,6 +146,17 @@ constexpr int kValue2L2 = 32;
 constexpr int kPhaseUnits[kTypeIds] = {0, 1, 3, 3, 5, 8, 9, 5, 5, 5, 5, 5, 8, 9};
 
 // ---------------------------------------------------------------------------
+// Architecture v3 (docs/NNUE_V3_DESIGN.md): v1 inputs, layer-stack value head
+// selected by both kings' rank bands (Suisho11 / YaneuraOu k3k3).
+// ---------------------------------------------------------------------------
+constexpr int kStacks = 9;
+constexpr int kStackFnK3K3 = 1;     // header stack_fn: both kings' rank bands (Suisho11)
+constexpr int kStackFnHand9 = 2;    // header stack_fn: min(pieces in both hands / 2, 8)
+constexpr bool ValidStackFn(int fn) { return fn == kStackFnK3K3 || fn == kStackFnHand9; }
+constexpr int kValue3MaxL2 = 64;    // v3 accepts l2, l3 in {16, 32, 64}
+constexpr int kValue3MaxL3 = 64;
+
+// ---------------------------------------------------------------------------
 // Move buckets (stm frame), see move_buckets.cc.
 // ---------------------------------------------------------------------------
 constexpr int kPlainBuckets = 8115;
