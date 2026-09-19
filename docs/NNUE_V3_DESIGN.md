@@ -37,7 +37,10 @@ pairwise-multiplied activation (3·l1/2), PST skip. Nothing changes.
 
 ## 2. Stack selection (C++, `nnue/features.{h,cc}`)
 
-`kStacks = 9`, `kStackFnK3K3 = 1`.
+`kStacks = 9`; two selectors, chosen per net by the header's `stack_fn`:
+`kStackFnK3K3 = 1` (below) and `kStackFnHand9 = 2`
+(`min(pieces in both hands / 2, 8)`, added after measuring that k3k3 puts
+70–96% of real positions into stack 8).
 
 ```
 own = KingFrameSq(board, stm) % 9          // stm king rank in the stm frame; own home rank = 8
@@ -85,7 +88,7 @@ One `qb` for all stacks (calibrated over every L2 row).
 `n_phase = 0`, new header fields `uint16_t n_stacks` and `uint16_t stack_fn`
 taken from the reserved area (v1/v2 files have zeros there; header size stays
 256 B). Loader: `l1 % 256 == 0`, l2/l3 as above, `qa == 128`,
-`q_pst == 256`, `n_stacks == 9`, `stack_fn == 1`.
+`q_pst == 256`, `n_stacks == 9`, `stack_fn ∈ {1, 2}`.
 
 ## 5. Training
 
@@ -116,10 +119,13 @@ taken from the reserved area (v1/v2 files have zeros there; header size stays
 Both from scratch on the **exact sup2 recipe and shard mix** (400k steps), so
 the only difference vs the 3252 value net is the head:
 
-| run | head | GPU |
-|---|---|---|
-| v3a | 9 stacks × (16, 32) — v1 head dims | cuda:0 |
-| v3b | 9 stacks × (32, 32) — also 2× L2 width | cuda:1 |
+As run (changed from the first draft's L2-width variant once the k3k3 skew
+was measured; L2 32 also costs +25% value-eval time):
+
+| run | head | selector | GPU |
+|---|---|---|---|
+| v3h | 9 stacks × (16, 32) | hand9 | cuda:0 |
+| v3k | 9 stacks × (16, 32) | k3k3 | cuda:1 |
 
 Judge by: val loss (same val set), **M2** (error vs held-out Suisho11
 100k-node scores, `data/teacher_out/val_value`), then value-only gates vs the
