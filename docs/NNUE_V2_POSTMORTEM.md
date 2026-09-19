@@ -141,6 +141,21 @@ the policy net's quality (−10 Elo from 5k→20k in r1; −46 Elo in v2x).
 - **Measure quantisation first** when a trained net disappoints — it took an
   hour and redirected 3 days of compute at the right hypothesis.
 
+### Addendum (2026-09-19): v2's phase-conditioned L4 was a no-op
+
+Found while designing v3. `PhaseBucket` counts material units over board
+**and hands**. In shogi a captured piece goes to the captor's hand, so total
+material is conserved, and only promotions change the sum (upwards). On real
+data the bucket is effectively constant: 4096/4096 positions each from the val
+set, pack, teacher and selfplay shards landed in **bucket 7**. The test suite
+shows it too (39,255 of 39,281 test positions in bucket 7). So v2's "L4
+conditioned on 8 material-phase buckets" trained a single L4. Only 1 of its 8
+slices ever saw data, and it never tested phase conditioning. This doesn't
+change the verdict: the other v2 changes were exercised and gave no gain. But
+"phase-conditioned head" should not be listed as a tested-and-failed idea. A
+shogi progress signal has to use something that actually varies, such as
+pieces in hand (see `NNUE_V3_DESIGN.md`, stack selector `hand9`).
+
 ## 6. Assets preserved (for any future round 3)
 
 - `/workspace/runs/v2/nets/{value,policy}.nn` (v2r1), ckpts under
