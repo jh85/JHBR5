@@ -201,7 +201,13 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   const int16_t* acc_us = RefreshFrame(board, stm);
   const int16_t* acc_them = RefreshFrame(board, ~stm);
 
+#ifdef JHBR5_MEASURE_SKIP_GROUPB
+  // Measurement-only build (docs: in-engine cost share of the threat features).
+  // Produces WRONG evaluations: never use for play or gates.
+  feats_b_.Clear();
+#else
   GroupBFeatures(board, &feats_b_);
+#endif
   const size_t stride = static_cast<size_t>(l1_);
   for (int i = 0; i < feats_b_.n; ++i) simd::Prefetch(net_->b_w + feats_b_.idx[i] * stride);
   int16_t* acc_b = acc_b_.data();

@@ -48,7 +48,9 @@ class AlignedBuffer {
     if (huge) bytes = (bytes + kHugePage - 1) / kHugePage * kHugePage;
     data_ = static_cast<T*>(std::aligned_alloc(huge ? kHugePage : 64, bytes));
     if (!data_) throw std::bad_alloc();
+#ifndef JHBR5_DISABLE_HUGEPAGE      // -DJHBR5_DISABLE_HUGEPAGE builds the A/B control
     if (huge) ::madvise(data_, bytes, MADV_HUGEPAGE);
+#endif
     std::memset(data_, 0, bytes);
   }
 
