@@ -1,5 +1,7 @@
 #pragma once
 
+#include <sys/mman.h>
+
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -31,13 +33,23 @@ class AlignedBuffer {
     return *this;
   }
 
+  // Large buffers (the NNUE weight tables) are 2 MB aligned and advised as
+  // transparent huge pages: row fetches are random over hundreds of MB, so
+  // 4 KB pages cost a TLB miss per row. THP mode is usually `madvise`, hence
+  // the explicit advice. Failure is harmless (plain 4 KB pages).
+  static constexpr size_t kHugePage = 2u << 20;
+
   void Allocate(size_t count) {
     std::free(data_);
     count_ = count;
-    const size_t bytes = ((count * sizeof(T)) + 63) / 64 * 64;
-    data_ = static_cast<T*>(std::aligned_alloc(64, bytes == 0 ? 64 : bytes));
+    size_t bytes = ((count * sizeof(T)) + 63) / 64 * 64;
+    if (bytes == 0) bytes = 64;
+    const bool huge = bytes >= kHugePage;
+    if (huge) bytes = (bytes + kHugePage - 1) / kHugePage * kHugePage;
+    data_ = static_cast<T*>(std::aligned_alloc(huge ? kHugePage : 64, bytes));
     if (!data_) throw std::bad_alloc();
-    std::memset(data_, 0, bytes == 0 ? 64 : bytes);
+    if (huge) ::madvise(data_, bytes, MADV_HUGEPAGE);
+    std::memset(data_, 0, bytes);
   }
 
   T* data() { return data_; }
