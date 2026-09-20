@@ -53,7 +53,7 @@ struct SearchConfig {
   jhbr2::TimeBudget time_budget;
   int threads = 1;
   int max_moves_to_draw = 100000;
-  int leaf_mate_depth = 5;
+  int leaf_mate_depth = 3;
 
   // Before returning a move, reject root candidates that let the opponent
   // force mate within this many plies.

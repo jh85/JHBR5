@@ -1,5 +1,31 @@
 # JHBR5 changelog
 
+## Unreleased — search: LeafMateDepth default 5 -> 3 (2026-09-19/20)
+
+The per-leaf shallow mate probe ran to 5 plies at every new leaf. Measured
+against the frozen 3252 pair (SPRT [0, 10], both sides identical except the
+option, CPU-parallel gates):
+
+| clock | nodes/move (5 -> 3) | pairs | depth 3 score | Elo |
+|---|---|---|---|---|
+| 1 s/move | 43k -> 68k | 96 | 69.5% | +144 (accepted) |
+| 3 s/move | 122k -> 194k | 96 | 64.8% | +107 (accepted) |
+| 10 s/move | 409k -> 677k | 191 | 59.3% | +65 [+37, +95] (LLR at the accept bound) |
+
+Depth 3 is ~3.2x faster than depth 5 for a lone engine (275-282k vs 86-90k
+nps, 4 threads; ~1.67x under a loaded gate machine), and a node doubling is
+worth ~+200 Elo at these depths (`runs/diag/m1_*`), which outweighs the mates
+the deeper probe finds -- most of which the tree search or the root mate
+solver (`RootMateDepth 7`) finds anyway. Depth 2 (-26) and depth 1 (~0) are no
+better than 3. This is `docs/DESIGN.md` §13 risk 3, now measured. Other
+engines keep 5 because their per-leaf eval is far more expensive than JHBR5's
+~9 us CPU NNUE, so the probe costs them relatively less.
+
+Changed: `mcts/uct_search.h` `leaf_mate_depth` default, the USI option default
+and the invalid-value fallback in `usi/usi_engine.cc`, `README.md`,
+`docs/ENGINE_PARAMETER_INVENTORY.md`, `tools/shgterm-config.example.yaml`.
+Floodgate configs that set the option explicitly must be updated by hand.
+
 ## Unreleased — NNUE v2 architecture (branch `nnue-v2`)
 
 v2 is an additional net architecture selected per file by

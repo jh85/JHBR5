@@ -13,7 +13,7 @@ usi:
     Threads: {type: spin, value: 6}
     EvalCacheMB: {type: spin, value: 256}
     TreeMemoryMB: {type: spin, value: 24576}
-    LeafMateDepth: {type: spin, value: 5}
+    LeafMateDepth: {type: spin, value: 3}
     RootMateDepth: {type: spin, value: 7}
     TimeManagement: {type: combo, value: "on"}
     MoveOverheadMs: {type: spin, value: 800}

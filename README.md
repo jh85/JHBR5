@@ -62,7 +62,7 @@ build/bench_nnue test/legal100.sfens               # raw network throughput
 | `EvalCacheMB` | 64 | value cache (position hash → WDL) |
 | `TreeMemoryMB` | 4096 | stop the search when live tree nodes exceed this |
 | `CInit`, `CBase`, `FpuReduction` (+`Root` variants) | 1.25, 19652, 0.27 | PUCT |
-| `LeafMateMode`, `LeafMateDepth`, `RootMateDepth`, `RootMateSolver` | shallow, 5, 7, bns | mate integration |
+| `LeafMateMode`, `LeafMateDepth`, `RootMateDepth`, `RootMateSolver` | shallow, 3, 7, bns | mate integration |
 | `UseButterfly`, `ButterflyDivisor`, `ButterflyReduction` | false | Monty history bonus on policy logits |
 | `UsePolicyTemperature`, `Pst*` | false | Monty depth/Q policy softmax temperature |
 | `DrawScale`, `DrawQuadratic` | 0 | Monty draw-share adjustment |

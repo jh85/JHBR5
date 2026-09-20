@@ -258,7 +258,7 @@ void USIEngine::CmdUsi() {
   Send("option name ResignThreshold type string default 0.01");
   Send("option name InfoIntervalMs type spin default 1000 min 100 max 10000");
   Send("option name LeafMateMode type combo default shallow var off var shallow");
-  Send("option name LeafMateDepth type spin default 5 min 1 max 7");
+  Send("option name LeafMateDepth type spin default 3 min 1 max 7");
   Send("option name RootMateDepth type spin default 7 min 0 max 7");
   Send("option name MaxMovesToDraw type spin default 100000 min 1 max 100000");
   Send("option name MaxMoveTime type spin default 0 min 0 max 300000");
@@ -514,7 +514,7 @@ void USIEngine::RegisterOptionParsers() {
         if (mode == "shallow") {
           if (search_config_.leaf_mate_depth <= 0 ||
               search_config_.leaf_mate_depth % 2 == 0) {
-            search_config_.leaf_mate_depth = 5;
+            search_config_.leaf_mate_depth = 3;
           }
         } else if (mode == "off") {
           search_config_.leaf_mate_depth = 0;

@@ -96,7 +96,7 @@ overshoot the exact limit by work already gathered into their batches.
 | USI option | Default | Advertised range | Class | Active effect |
 |---|---:|---:|---|---|
 | `LeafMateMode` | `shallow` | `off`, `shallow` | Tune | Enables or disables depth-bounded mate checks before NN evaluation |
-| `LeafMateDepth` | 5 | 1--7 | Tune | Rounded down to one of 1, 3, 5, 7 |
+| `LeafMateDepth` | 3 | 1--7 | Tuned 2026-09-19 | Rounded down to one of 1, 3, 5, 7; 3 beats 5 by +144/+107/+65 Elo at 1/3/10 s per move (SPRT vs the 3252 pair), 2 and 1 are no better than 3 |
 | `RootMateDepth` | 7 | 0--7 | Tune/safety | Rejects root candidates allowing an opponent mate; zero disables, positive values round down to odd |
 | `MaxMoveTime` | 0 | 0--300,000 ms | Operational | Hard move cap; zero disables |
 | `MaxMoveTime1m` | 0 | 0--60,000 ms | Operational | Replaces `MaxMoveTime` when remaining main time is below 60 seconds; zero disables |
