@@ -78,7 +78,7 @@ class BatchReader {
         stack_fn_(stack_fn) {
     EnsureInit();
     if (paths_.empty()) throw std::invalid_argument("no shard paths");
-    if (arch_ < 1 || arch_ > 3) throw std::invalid_argument("arch must be 1, 2 or 3");
+    if (arch_ < 1 || arch_ > 4) throw std::invalid_argument("arch must be 1, 2, 3 or 4");
     if (arch_ == 3 && !nnue::ValidStackFn(stack_fn_)) throw std::invalid_argument("bad stack_fn");
   }
 
@@ -206,7 +206,11 @@ class BatchReader {
           // arch 3 (docs/NNUE_V3_DESIGN.md): v1 inputs + the layer-stack index.
           if (arch_ == 3) stack[i] = nnue::StackBucket(board, stack_fn_);
         }
-        nnue::GroupBFeatures(board, &fb);
+        if (arch_ == 4) {
+          nnue::GroupB4Features(board, &fb);
+        } else {
+          nnue::GroupBFeatures(board, &fb);
+        }
         b.insert(b.end(), fb.idx, fb.idx + fb.n);
         b_off.push_back(static_cast<int64_t>(b.size()));
         if (arch_ == 2) {
@@ -344,8 +348,12 @@ void WriteNet(const std::string& path, int kind, const std::vector<uint32_t>& l1
               int l3, int qa, int qb, int q_pst, bool see, const py::dict& tensors,
               int version, int n_phase, int n_stacks, int stack_fn) {
   EnsureInit();
-  if (version != 1 && version != nnue::kNetVersion2 && version != nnue::kNetVersion3) {
-    throw std::invalid_argument("version must be 1, 2 or 3");
+  if (version != 1 && version != nnue::kNetVersion2 && version != nnue::kNetVersion3 &&
+      version != nnue::kNetVersion4) {
+    throw std::invalid_argument("version must be 1, 2, 3 or 4");
+  }
+  if (version == nnue::kNetVersion4 && kind != nnue::kNetKindValue) {
+    throw std::invalid_argument("v4 is value-only");
   }
   if (version == nnue::kNetVersion3) {
     if (kind != nnue::kNetKindValue) throw std::invalid_argument("v3 is value-only");
@@ -379,12 +387,15 @@ void WriteNet(const std::string& path, int kind, const std::vector<uint32_t>& l1
   }
   nnue::NetHeader h{};
   h.kind = static_cast<uint32_t>(kind);
-  h.feature_set_id = version == nnue::kNetVersion2 ? nnue::FeatureSetIdV2() : nnue::FeatureSetId();
+  h.feature_set_id = version == nnue::kNetVersion2   ? nnue::FeatureSetIdV2()
+                     : version == nnue::kNetVersion4 ? nnue::FeatureSetIdV4()
+                                                     : nnue::FeatureSetId();
   h.bucket_table_id = kind == nnue::kNetKindPolicy ? nnue::BucketTableId(see) : 0;
   if (version == nnue::kNetVersion2) {
     h.version = nnue::kNetVersion2;
     h.n_phase = static_cast<uint16_t>(n_phase);
   }
+  if (version == nnue::kNetVersion4) h.version = nnue::kNetVersion4;
   if (version == nnue::kNetVersion3) {  // v1 feature set id (same inputs)
     h.version = nnue::kNetVersion3;
     h.n_stacks = static_cast<uint16_t>(n_stacks);
@@ -432,12 +443,15 @@ PYBIND11_MODULE(jhbr5, m) {
   m.attr("STACKS") = nnue::kStacks;
   m.attr("STACK_FN_K3K3") = nnue::kStackFnK3K3;
   m.attr("STACK_FN_HAND9") = nnue::kStackFnHand9;
+  m.attr("GROUP_B4_INPUTS") = nnue::kGroupB4Inputs;
+  m.attr("THREAT_CLASSES4") = nnue::kThreatClasses4;
   m.attr("NET_KIND_VALUE") = nnue::kNetKindValue;
   m.attr("NET_KIND_POLICY") = nnue::kNetKindPolicy;
   m.attr("MAX_LEGAL_MOVES") = lczero::kMaxLegalMoves;
 
   m.def("feature_set_id", [] { return nnue::FeatureSetId(); });
   m.def("feature_set_id_v2", [] { return nnue::FeatureSetIdV2(); });
+  m.def("feature_set_id_v4", [] { return nnue::FeatureSetIdV4(); });
   m.def("king_bucket", [](py::array_t<int64_t> sq) {
     auto r = sq.unchecked<1>();
     py::array_t<int64_t> out(r.shape(0));
@@ -472,10 +486,16 @@ PYBIND11_MODULE(jhbr5, m) {
       nnue::GroupBFeatures(b, &fb);
       return py::make_tuple(ToArray(a1), ToArray(a2), ToArray(fb), nnue::PhaseBucket(b));
     }
-    if (arch != 1 && arch != 3) throw std::invalid_argument("arch must be 1, 2 or 3");
+    if (arch != 1 && arch != 3 && arch != 4) {
+      throw std::invalid_argument("arch must be 1, 2, 3 or 4");
+    }
     nnue::GroupAFeatures(b, b.side_to_move(), &a1);
     nnue::GroupAFeatures(b, ~b.side_to_move(), &a2);
-    nnue::GroupBFeatures(b, &fb);
+    if (arch == 4) {
+      nnue::GroupB4Features(b, &fb);
+    } else {
+      nnue::GroupBFeatures(b, &fb);
+    }
     if (arch == 3) {
       if (!nnue::ValidStackFn(stack_fn)) throw std::invalid_argument("bad stack_fn");
       return py::make_tuple(ToArray(a1), ToArray(a2), ToArray(fb), nnue::StackBucket(b, stack_fn));

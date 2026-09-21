@@ -131,6 +131,19 @@ class ValueNet(nn.Module):
         return w.clamp(-QA_CLIP, QA_CLIP)
 
 
+class ValueNetV4(ValueNet):
+    """v4 value net (docs/NNUE_V4_DESIGN.md): v1 in every respect except group B,
+    which uses the reduced threat table (enemy-occupied targets, 8 classes).
+    ~40 active group-B rows per position instead of ~96."""
+
+    def __init__(self, l1=1024, factorise=True, sparse=False):
+        super().__init__(l1, factorise, sparse)
+        self.b = SparseGroup(jhbr5.GROUP_B4_INPUTS, l1, 40, sparse)
+        self.pst = nn.EmbeddingBag(jhbr5.GROUP_B4_INPUTS, 3, mode="sum",
+                                   include_last_offset=True, sparse=sparse)
+        nn.init.zeros_(self.pst.weight)
+
+
 class ValueNetV3(ValueNet):
     """v3 value net (docs/NNUE_V3_DESIGN.md §3): the v1 feature transformer
     (factorisers included) and a layer-stack head. All stacks start as copies

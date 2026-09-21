@@ -23,6 +23,7 @@ class ValueNet {
   int version() const { return version_; }
   bool is_v2() const { return version_ == 2; }
   bool is_v3() const { return version_ == 3; }
+  bool is_v4() const { return version_ == 4; }
   int l2() const { return l2_; }        // v3 head widths (v1: kValueL2/L3)
   int l3() const { return l3_; }
   int stack_fn() const { return stack_fn_; }
@@ -46,6 +47,7 @@ class ValueNet {
   bool LoadV1(const std::string& path, std::string* err);
   bool LoadV2(const std::string& path, std::string* err);
   bool LoadV3(const std::string& path, std::string* err);
+  bool LoadV4(const std::string& path, std::string* err);
 
   NetFile file_;
   int l1_ = 0;
@@ -81,6 +83,7 @@ class ValueScratch {
   int l1_;
   bool v2_;
   bool v3_;
+  bool v4_;
   AlignedBuffer<int16_t> cache_acc_;  // v1: [2][81][l1]; v2: [2][kKingBuckets][l1]
   FrameState state_[2][81];           // v2 uses only the first kKingBuckets per frame
   AlignedBuffer<int16_t> acc_b_;      // [l1]

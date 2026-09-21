@@ -343,6 +343,59 @@ int main(int argc, char** argv) {
     }
     std::remove(v3path.c_str());
   }
+  // 6c2. v4 architecture (reduced group B): same invariants, paired with v1 policy.
+  {
+    const std::string v4path = tmp + "/jhbr5_test_value_v4.nn";
+    if (!nnue::WriteRandomValueNetV4(v4path, 256, 1, &err)) {
+      std::printf("FAIL write v4 net: %s\n", err.c_str());
+      return 1;
+    }
+    nnue::NetworkSet nets4;
+    if (!nets4.Load(v4path, ppath, &err)) {
+      std::printf("FAIL load v4 nets: %s\n", err.c_str());
+      return 1;
+    }
+    std::vector<nnue::Wdl> ref4;
+    for (const ShogiBoard& b : boards) {
+      simd::force_scalar = true;
+      nnue::Evaluator es(nets4);
+      const nnue::Wdl ws = es.Evaluate(b);
+      simd::force_scalar = false;
+      nnue::Evaluator ev(nets4);
+      const nnue::Wdl wv = ev.Evaluate(b);
+      if (!SameWdl(ws, wv)) Fail("v4 scalar/isa wdl", b.ToSfen());
+      const float sum = wv.win + wv.draw + wv.loss;
+      if (!(std::fabs(sum - 1.0f) < 1e-5f)) Fail("v4 wdl distribution", b.ToSfen());
+      ref4.push_back(wv);
+    }
+    {
+      nnue::Evaluator cached(nets4);
+      Rng rng{13};
+      int steps = 0;
+      for (ShogiBoard b : boards) {
+        for (int ply = 0; ply < 12; ++ply) {
+          const nnue::Wdl wc = cached.Evaluate(b);
+          nnue::Evaluator fresh(nets4);
+          if (!SameWdl(wc, fresh.Evaluate(b))) Fail("v4 finny == scratch", b.ToSfen());
+          ++steps;
+          MoveList moves = b.GenerateLegalMoves();
+          if (moves.empty()) break;
+          b.DoMove(moves[static_cast<int>(rng.Next() % moves.size())]);
+        }
+      }
+      std::printf("v4 finny walk: %d evaluations, %.1f B-rows/eval (v1 path unaffected)\n",
+                  steps, static_cast<double>(cached.value().rows_b()) / steps);
+    }
+    {  // v1 and v4 coexist
+      nnue::Evaluator ev1(nets), ev4(nets4);
+      for (size_t i = 0; i < boards.size(); ++i) {
+        if (!SameWdl(ev4.Evaluate(boards[i]), ref4[i])) Fail("v4 determinism", boards[i].ToSfen());
+        if (!SameWdl(ev1.Evaluate(boards[i]), ref_wdl[i])) Fail("v1 interleaved with v4", boards[i].ToSfen());
+      }
+    }
+    std::remove(v4path.c_str());
+  }
+
   // 6d. A v3 file is rejected as a policy net.
   {
     const std::string v3path = tmp + "/jhbr5_test_value_v3.nn";

@@ -20,15 +20,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import jhbr5  # noqa: E402
 from data import RecordDataset  # noqa: E402
 from export import (export_policy, export_policy_v2, export_value, export_value_v2, export_value_v3,  # noqa: E402
-                    DEFAULT_CALIB)
-from model import (PolicyNet, PolicyNetV2, ValueNet, ValueNetV2, ValueNetV3, policy_loss, value_loss,  # noqa: E402
-                   value_target)
+                    export_value_v4, DEFAULT_CALIB)
+from model import (PolicyNet, PolicyNetV2, ValueNet, ValueNetV2, ValueNetV3, ValueNetV4,  # noqa: E402
+                   policy_loss, value_loss, value_target)
 
 
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--net", choices=["value", "policy"], required=True)
-    ap.add_argument("--arch", choices=["v1", "v2", "v3"], default="v1",
+    ap.add_argument("--arch", choices=["v1", "v2", "v3", "v4"], default="v1",
                     help="NNUE architecture (docs/NNUE_V2_DESIGN.md, docs/NNUE_V3_DESIGN.md; v3 is value-only)")
     ap.add_argument("--v3-l2", type=int, default=16, help="v3: per-stack L2 width (16, 32 or 64)")
     ap.add_argument("--v3-l3", type=int, default=32, help="v3: per-stack L3 width (16, 32 or 64)")
@@ -82,7 +82,7 @@ def lr_at(step, args):
     return args.lr_final + 0.5 * (args.lr - args.lr_final) * (1.0 + math.cos(math.pi * t))
 
 
-ARCH_ID = {"v1": 1, "v2": 2, "v3": 3}
+ARCH_ID = {"v1": 1, "v2": 2, "v3": 3, "v4": 4}
 
 
 def load_validation(args, see):
@@ -126,11 +126,14 @@ def main():
     see = not args.no_see
     v2 = args.arch == "v2"
     v3 = args.arch == "v3"
-    if v3 and args.net != "value":
-        raise SystemExit("--arch v3 is value-only (docs/NNUE_V3_DESIGN.md)")
+    v4 = args.arch == "v4"
+    if (v3 or v4) and args.net != "value":
+        raise SystemExit("--arch v3/v4 are value-only (docs/NNUE_V3_DESIGN.md, NNUE_V4_DESIGN.md)")
     l1 = args.l1 or (1024 if args.net == "value" else 4096)
 
-    if v3:
+    if v4:
+        model = ValueNetV4(l1, factorise=not args.no_factoriser)
+    elif v3:
         model = ValueNetV3(l1, args.v3_l2, args.v3_l3, args.stack_fn, factorise=not args.no_factoriser)
     elif args.net == "value":
         model = ValueNetV2(l1) if v2 else ValueNet(l1, factorise=not args.no_factoriser)
@@ -153,7 +156,8 @@ def main():
                        arch=ARCH_ID[args.arch], stack_fn=args.stack_fn)
     loader = DataLoader(ds, batch_size=None, num_workers=args.workers, pin_memory=device.type == "cuda",
                         persistent_workers=args.workers > 0)
-    fs_id = jhbr5.feature_set_id_v2() if v2 else jhbr5.feature_set_id()
+    fs_id = (jhbr5.feature_set_id_v2() if v2 else
+             jhbr5.feature_set_id_v4() if v4 else jhbr5.feature_set_id())
     if v3:
         print(f"v3 head: {jhbr5.STACKS} stacks x (l2 {args.v3_l2}, l3 {args.v3_l3}), stack_fn {args.stack_fn}")
     print(f"{args.net} net arch={args.arch} l1={l1} params={sum(p.numel() for p in model.parameters())/1e6:.1f}M "
@@ -220,7 +224,8 @@ def main():
         model.eval()
         model.cpu()
         if args.net == "value":
-            qb = (export_value_v3 if v3 else export_value_v2 if v2 else export_value)(model, args.export, DEFAULT_CALIB)
+            qb = (export_value_v4 if v4 else export_value_v3 if v3 else export_value_v2 if v2
+                  else export_value)(model, args.export, DEFAULT_CALIB)
             print(f"exported {args.export} qb={qb}")
         else:
             (export_policy_v2 if v2 else export_policy)(model, args.export)

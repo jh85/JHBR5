@@ -29,8 +29,10 @@ except ImportError as e:
     print(f"SKIP: {e}")
     sys.exit(77)
 
-from export import export_policy, export_policy_v2, export_value, export_value_v2, export_value_v3  # noqa: E402
-from model import PolicyNet, PolicyNetV2, ValueNet, ValueNetV2, ValueNetV3, pairwise, screlu  # noqa: E402
+from export import (export_policy, export_policy_v2, export_value, export_value_v2,  # noqa: E402
+                    export_value_v3, export_value_v4)
+from model import (PolicyNet, PolicyNetV2, ValueNet, ValueNetV2, ValueNetV3, ValueNetV4,  # noqa: E402
+                   pairwise, screlu)
 from quantized import (policy_forward_q, policy_forward_q_v2, quantize_policy, quantize_policy_v2,  # noqa: E402
                        quantize_value, quantize_value_v2, quantize_value_v3, value_forward_q, value_forward_q_v2,
                        value_forward_q_v3)
@@ -234,5 +236,33 @@ for l2, l3, stack_fn in [(16, 32, jhbr5.STACK_FN_K3K3), (32, 64, jhbr5.STACK_FN_
     print(f"test_net_roundtrip arch v3 (l2 {l2}, l3 {l3}, stack_fn {stack_fn}): {len(sfens)} positions, "
           f"qb={qb3}, stacks {sorted(stacks_seen)}, engine vs integer reference: wdl {max_wdl:.2e}; "
           f"engine vs float model: wdl {max_wdl_float:.3e}; {'FAILED' if fails else 'ok'}")
+
+# --- arch v4 (docs/NNUE_V4_DESIGN.md): reduced group B, v1 head -----------------
+value4 = ValueNetV4(256, factorise=True).eval()
+with torch.no_grad():
+    value4.p.weight.uniform_(-0.05, 0.05)
+    value4.pst.weight.uniform_(-0.5, 0.5)
+    value4.l2.weight.uniform_(-2.0, 2.0)
+value4.clip_weights()
+v4path = os.path.join(args.tmp, "jhbr5_rt_value4.nn")
+qb4 = export_value_v4(value4, v4path, sfens)
+tv4 = quantize_value(value4, qb4)
+with open(v4path, "rb") as f:
+    assert struct.unpack_from("<I", f.read(12), 8)[0] == 4
+engine4 = run_eval(v4path, v3ppath)
+max_wdl = 0.0
+for sfen in sfens:
+    e = engine4[sfen]
+    a_us, a_them, b = jhbr5.value_features(sfen, arch=4)
+    ref_wdl, _ = value_forward_q(tv4, qb4, a_us, a_them, b)
+    d = float(np.abs(ref_wdl - e["wdl"]).max())
+    max_wdl = max(max_wdl, d)
+    if d > 2e-5:
+        fails += 1
+        print(f"FAIL v4 wdl {sfen}: engine {e['wdl']} ref {ref_wdl}")
+os.remove(v4path)
+print(f"test_net_roundtrip arch v4: {len(sfens)} positions, qb={qb4}, engine vs integer "
+      f"reference: wdl {max_wdl:.2e}; {'FAILED' if fails else 'ok'}")
+
 os.remove(v3ppath)
 sys.exit(1 if fails else 0)

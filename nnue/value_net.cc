@@ -17,6 +17,7 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
   }
   version_ = static_cast<int>(h.version);
   if (version_ == 3) return LoadV3(path, err);
+  if (version_ == 4) return LoadV4(path, err);
   return version_ == 2 ? LoadV2(path, err) : LoadV1(path, err);
 }
 
@@ -127,11 +128,45 @@ bool ValueNet::LoadV3(const std::string& path, std::string* err) {
          l4_b && pst;
 }
 
+// v4 (docs/NNUE_V4_DESIGN.md): v1 head and group A; group B is the reduced
+// threat table (kGroupB4Inputs).
+bool ValueNet::LoadV4(const std::string& path, std::string* err) {
+  const NetHeader& h = file_.header();
+  if (h.feature_set_id != FeatureSetIdV4()) {
+    *err = path + ": feature set id mismatch (net was trained for a different mapping)";
+    return false;
+  }
+  l1_ = static_cast<int>(h.l1[0]);
+  qb_ = static_cast<int>(h.qb);
+  if (l1_ <= 0 || l1_ % 256 != 0 || h.l1[1] != h.l1[0] || h.l1[2] != h.l1[0] ||
+      h.l2 != kValueL2 || h.l3 != kValueL3 || h.qa != kQA || h.q_pst != kQPst ||
+      qb_ <= 0) {
+    *err = path + ": unsupported value-net dimensions";
+    return false;
+  }
+  const auto L1 = static_cast<uint64_t>(l1_);
+  const uint64_t half3 = 3 * L1 / 2;
+  a_w = file_.TensorAs<int8_t>("a_w", DType::kI8, {kGroupAInputs, L1}, err);
+  a_b = file_.TensorAs<int16_t>("a_b", DType::kI16, {L1}, err);
+  b_w = file_.TensorAs<int8_t>("b_w", DType::kI8, {kGroupB4Inputs, L1}, err);
+  b_b = file_.TensorAs<int16_t>("b_b", DType::kI16, {L1}, err);
+  l2_w = file_.TensorAs<int16_t>("l2_w", DType::kI16, {kValueL2, half3}, err);
+  l2_b = file_.TensorAs<int16_t>("l2_b", DType::kI16, {kValueL2}, err);
+  l3_w = file_.TensorAs<float>("l3_w", DType::kF32, {kValueL3, kValueL2}, err);
+  l3_b = file_.TensorAs<float>("l3_b", DType::kF32, {kValueL3}, err);
+  l4_w = file_.TensorAs<float>("l4_w", DType::kF32, {3, kValueL3}, err);
+  l4_b = file_.TensorAs<float>("l4_b", DType::kF32, {3}, err);
+  pst = file_.TensorAs<int16_t>("pst", DType::kI16, {kGroupB4Inputs, 3}, err);
+  return a_w && a_b && b_w && b_b && l2_w && l2_b && l3_w && l3_b && l4_w &&
+         l4_b && pst;
+}
+
 ValueScratch::ValueScratch(const ValueNet& net)
     : net_(&net),
       l1_(net.l1()),
       v2_(net.is_v2()),
       v3_(net.is_v3()),
+      v4_(net.is_v4()),
       cache_acc_(static_cast<size_t>(2) * (v2_ ? kKingBuckets : 81) * net.l1()),
       acc_b_(net.l1()),
       act_(v2_ ? static_cast<size_t>(3) * net.l1()
@@ -206,7 +241,12 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   // Produces WRONG evaluations: never use for play or gates.
   feats_b_.Clear();
 #else
-  GroupBFeatures(board, &feats_b_);
+  // v4 shares the whole v1 pipeline and differs only in the group B mapping.
+  if (v4_) {
+    GroupB4Features(board, &feats_b_);
+  } else {
+    GroupBFeatures(board, &feats_b_);
+  }
 #endif
   const size_t stride = static_cast<size_t>(l1_);
   for (int i = 0; i < feats_b_.n; ++i) simd::Prefetch(net_->b_w + feats_b_.idx[i] * stride);

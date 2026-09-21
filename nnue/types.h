@@ -157,6 +157,18 @@ constexpr int kValue3MaxL2 = 64;    // v3 accepts l2, l3 in {16, 32, 64}
 constexpr int kValue3MaxL3 = 64;
 
 // ---------------------------------------------------------------------------
+// Architecture v4 (docs/NNUE_V4_DESIGN.md): v1 in every respect except group B,
+// whose threat pairs keep only ENEMY-occupied targets (dropping attacks on the
+// attacker's own pieces). That halves the active rows per eval — the measured
+// cost is the row count, not the row width — and makes the target-owner half of
+// the threat class redundant, so there are 8 classes instead of 16.
+// ---------------------------------------------------------------------------
+constexpr int kThreatClasses4 = 8;                                   // target type class only
+constexpr int kThreatInputs4 = 2 * kPairsPerOwner * kThreatClasses4;  // 131,648
+constexpr int kGroupB4Inputs = kNumSlots + kThreatInputs4;            // 133,992
+static_assert(kGroupB4Inputs == 133992);
+
+// ---------------------------------------------------------------------------
 // Move buckets (stm frame), see move_buckets.cc.
 // ---------------------------------------------------------------------------
 constexpr int kPlainBuckets = 8115;
@@ -207,6 +219,7 @@ void Init();
 // FeatureSetId() is the v1 id; FeatureSetIdV2() the v2 id (docs/NNUE_V2_DESIGN.md).
 uint32_t FeatureSetId();
 uint32_t FeatureSetIdV2();
+uint32_t FeatureSetIdV4();
 uint32_t BucketTableId(bool see_doubling);
 
 }  // namespace jhbr5::nnue

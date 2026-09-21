@@ -18,6 +18,7 @@ namespace {
 PairTables g_pairs;
 uint32_t g_feature_set_id = 0;
 uint32_t g_feature_set_id_v2 = 0;
+uint32_t g_feature_set_id_v4 = 0;
 uint32_t g_bucket_table_id[2] = {0, 0};
 bool g_initialized = false;
 
@@ -103,6 +104,16 @@ void Init() {
   h2 = Fnv1a(h2, g_pairs.off, sizeof(g_pairs.off));
   g_feature_set_id_v2 = h2;
 
+  uint32_t h4 = 2166136261u;
+  h4 = Fnv1a(h4, "JHBR5-FS4", 9);
+  h4 = FnvInt(h4, kNumSlots);
+  h4 = FnvInt(h4, kGroupAInputs);
+  h4 = FnvInt(h4, kGroupB4Inputs);
+  h4 = FnvInt(h4, kPolicyInputs);
+  h4 = FnvInt(h4, kThreatClasses4);
+  h4 = Fnv1a(h4, g_pairs.off, sizeof(g_pairs.off));
+  g_feature_set_id_v4 = h4;
+
   for (int see = 0; see < 2; ++see) {
     uint32_t b = 2166136261u;
     b = Fnv1a(b, "JHBR5-MB1", 9);
@@ -123,6 +134,11 @@ uint32_t FeatureSetId() {
 uint32_t FeatureSetIdV2() {
   assert(g_initialized);
   return g_feature_set_id_v2;
+}
+
+uint32_t FeatureSetIdV4() {
+  assert(g_initialized);
+  return g_feature_set_id_v4;
 }
 
 uint32_t BucketTableId(bool see_doubling) {
@@ -273,6 +289,52 @@ Bitboard AttackedSquares(const ShogiBoard& board, Color c) {
     }
   }
   return result;
+}
+
+// Group B v4 (docs/NNUE_V4_DESIGN.md §1): absolute slots exactly as v1, then
+// threat pairs restricted to targets of the opposite colour to the attacker
+// (v1 also encoded attacks on one's own pieces). The target owner is therefore
+// implied and the class is just the target's type class (8, not 16).
+void GroupB4Features(const ShogiBoard& board, FeatureList<kMaxActiveB>* out) {
+  out->Clear();
+  const Color stm = board.side_to_move();
+  const Bitboard occ = board.occupied();
+
+  for (Color c : {BLACK, WHITE}) {
+    const int owner = c != stm;
+    // Absolute slots (identical to v1).
+    for (int tid = 1; tid < kTypeIds; ++tid) {
+      Bitboard bb = board.pieces(c, TypeFromId(tid));
+      while (bb.Any()) {
+        const Square sq = bb.Pop();
+        out->Push(BoardSlot(owner, tid, FrameSq(stm, sq)));
+      }
+    }
+    const lczero::Hand hand = board.hand(c);
+    for (int h = 0; h < kHandKinds; ++h) {
+      const int cnt = hand.Count(HandKindType(h));
+      for (int k = 1; k <= cnt; ++k) out->Push(HandSlot(owner, h, k));
+    }
+    // Threat pairs: enemy-occupied targets only.
+    const Bitboard enemies = board.pieces(~c);
+    for (int tid = 0; tid < kTypeIds; ++tid) {
+      const PieceType pt = TypeFromId(tid);
+      Bitboard bb = board.pieces(c, pt);
+      while (bb.Any()) {
+        const Square from = bb.Pop();
+        Bitboard att = board.PieceAttacks(pt, c, from, occ) & enemies;
+        const int own_from = OwnSq(c, from);
+        while (att.Any()) {
+          const Square to = att.Pop();
+          const int cls = ThreatClass(TypeId(board.piece_on(to).GetType()));
+          const int pair = PairIndex(tid, own_from, OwnSq(c, to));
+          out->Push(kNumSlots +
+                    ((owner * kPairsPerOwner + pair) * kThreatClasses4 + cls));
+        }
+      }
+    }
+  }
+  assert(out->n <= kMaxActiveB);
 }
 
 void PolicyFeatures(const ShogiBoard& board,

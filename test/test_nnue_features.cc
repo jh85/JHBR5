@@ -104,6 +104,7 @@ int main(int argc, char** argv) {
   int positions = 0, max_b = 0, max_p = 0, max_p2 = 0;
   long phase_hist[kPhaseBuckets] = {};
   long stack_hist[2][kStacks] = {};
+  long b4_active = 0, b1_active = 0;
   // SEE picks the lowest-square attacker among equal piece types, which is not
   // frame invariant when two same-type pieces attack the target and x-rays
   // differ (Stockfish and Monty share this property). Such cases are counted
@@ -199,6 +200,21 @@ int main(int argc, char** argv) {
     if (PhaseBucket(flipped) != ph) Fail("phase flip invariance", sfen);
     ++phase_hist[ph < 0 || ph >= kPhaseBuckets ? 0 : ph];
 
+    // v4 group B: in range, flip invariant, and never more active than v1.
+    {
+      FeatureList<kMaxActiveB> b4, fb4, b1;
+      GroupB4Features(board, &b4);
+      GroupB4Features(flipped, &fb4);
+      for (int i = 0; i < b4.n; ++i) {
+        if (b4.idx[i] < 0 || b4.idx[i] >= kGroupB4Inputs) Fail("B4 range", sfen);
+      }
+      if (Sorted(b4) != Sorted(fb4)) Fail("B4 flip invariance", sfen);
+      GroupBFeatures(board, &b1);
+      if (b4.n > b1.n) Fail("B4 active count exceeds v1", sfen);
+      b4_active += b4.n;
+      b1_active += b1.n;
+    }
+
     // v3 layer stacks: in range and invariant under the colour flip (both
     // selectors are stm-relative / colour-symmetric).
     for (int fn : {kStackFnK3K3, kStackFnHand9}) {
@@ -239,7 +255,10 @@ int main(int argc, char** argv) {
     std::printf("], stacks(fn %d) [", fn + 1);
     for (int i = 0; i < kStacks; ++i) std::printf("%s%ld", i ? " " : "", stack_hist[fn][i]);
   }
-  std::printf("], see frame mismatches %ld/%ld, %s\n",
+  std::printf("], group B active/pos v1 %.1f v4 %.1f",
+              static_cast<double>(b1_active) / (positions > 0 ? positions : 1),
+              static_cast<double>(b4_active) / (positions > 0 ? positions : 1));
+  std::printf(", see frame mismatches %ld/%ld, %s\n",
               see_mismatch, see_checked, failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }

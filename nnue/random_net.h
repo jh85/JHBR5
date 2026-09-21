@@ -24,4 +24,9 @@ bool WriteRandomPolicyNetV2(const std::string& path, int l1, bool see_doubling,
 bool WriteRandomValueNetV3(const std::string& path, int l1, int l2, int l3,
                            int stack_fn, uint64_t seed, std::string* err);
 
+// v4 architecture (docs/NNUE_V4_DESIGN.md): version=4 header, v1 head/group A,
+// reduced group B (kGroupB4Inputs).
+bool WriteRandomValueNetV4(const std::string& path, int l1, uint64_t seed,
+                           std::string* err);
+
 }  // namespace jhbr5::nnue

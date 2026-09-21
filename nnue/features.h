@@ -50,6 +50,10 @@ void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
 // Group B, from scratch (frame = side to move).
 void GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out);
 
+// Group B v4 (docs/NNUE_V4_DESIGN.md): as v1 but threat pairs only for targets
+// of the opposite colour to the attacker, with 8 target classes.
+void GroupB4Features(const ShogiBoard& board, FeatureList<kMaxActiveB>* out);
+
 // Policy inputs (frame = side to move).
 void PolicyFeatures(const ShogiBoard& board,
                     FeatureList<kMaxActivePolicy>* out);

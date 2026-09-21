@@ -69,7 +69,7 @@ bool NetFile::Load(const std::string& path, std::string* err) {
   if (std::fread(&header_, sizeof(header_), 1, f) != 1) return fail("short header");
   if (std::memcmp(header_.magic, kNetMagic, 8) != 0) return fail("bad magic");
   if (header_.version != kNetVersion && header_.version != kNetVersion2 &&
-      header_.version != kNetVersion3) {
+      header_.version != kNetVersion3 && header_.version != kNetVersion4) {
     return fail("unsupported version");
   }
   {

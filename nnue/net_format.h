@@ -20,6 +20,7 @@ constexpr char kNetMagic[8] = {'J', 'H', 'B', 'R', '5', 'N', 'N', '\0'};
 constexpr uint32_t kNetVersion = 1;
 constexpr uint32_t kNetVersion2 = 2;  // v2 architecture (docs/NNUE_V2_DESIGN.md)
 constexpr uint32_t kNetVersion3 = 3;  // v3 architecture (docs/NNUE_V3_DESIGN.md)
+constexpr uint32_t kNetVersion4 = 4;  // v4 architecture (docs/NNUE_V4_DESIGN.md)
 constexpr uint32_t kNetKindValue = 1;
 constexpr uint32_t kNetKindPolicy = 2;
 
