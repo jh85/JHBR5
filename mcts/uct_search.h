@@ -55,6 +55,12 @@ struct SearchConfig {
   int max_moves_to_draw = 100000;
   int leaf_mate_depth = 3;
 
+  // Visits an evaluated node needs before its moves are generated and policy
+  // priors computed (docs/DESIGN.md §7.2). 2 = expand on the second visit (the
+  // original behaviour); higher values back up the cached eval instead, trading
+  // policy detail for NPS (~0.6 expansions/node at ~20% of per-node time).
+  int expand_threshold = 2;
+
   // Before returning a move, reject root candidates that let the opponent
   // force mate within this many plies.
   int root_mate_depth = 7;

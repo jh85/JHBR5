@@ -514,6 +514,16 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
     }
   }
 
+  // Deferred expansion: until the edge has `expand_threshold` visits (this
+  // in-flight one included), re-use the cached evaluation instead of paying for
+  // move generation and policy priors. threshold 2 == expand on the second
+  // visit, i.e. unchanged behaviour.
+  if (!current->IsExpanded() && parent != nullptr && cfg.expand_threshold > 2 &&
+      parent->move_count.load(std::memory_order_acquire) < cfg.expand_threshold) {
+    visitor.value_win = EvaluateLeaf(*board);
+    return PlayoutStatus::kEvaluated;
+  }
+
   // Second visit: move generation and policy priors, then keep descending.
   if (!current->IsExpanded()) {
     std::lock_guard<std::mutex> lk(GetPositionMutex(board));

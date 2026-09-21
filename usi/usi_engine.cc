@@ -259,6 +259,7 @@ void USIEngine::CmdUsi() {
   Send("option name InfoIntervalMs type spin default 1000 min 100 max 10000");
   Send("option name LeafMateMode type combo default shallow var off var shallow");
   Send("option name LeafMateDepth type spin default 3 min 1 max 7");
+  Send("option name ExpandThreshold type spin default 2 min 2 max 16");
   Send("option name RootMateDepth type spin default 7 min 0 max 7");
   Send("option name MaxMovesToDraw type spin default 100000 min 1 max 100000");
   Send("option name MaxMoveTime type spin default 0 min 0 max 300000");
@@ -537,6 +538,14 @@ void USIEngine::RegisterOptionParsers() {
         int depth = std::clamp(ParseInt(value), 1, 7);
         if (depth % 2 == 0) --depth;
         search_config_.leaf_mate_depth = depth;
+        reset_search();
+        return OptionSetResult::kSetAndLog;
+      };
+
+  option_parsers_["expandthreshold"] =
+      [this, reset_search](const std::string& /*name*/,
+                           const std::string& value) {
+        search_config_.expand_threshold = std::clamp(ParseInt(value), 2, 16);
         reset_search();
         return OptionSetResult::kSetAndLog;
       };
