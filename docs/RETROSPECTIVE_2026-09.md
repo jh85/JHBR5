@@ -277,6 +277,74 @@ than we now have.
 
 ---
 
+## 8b. Is NNUE too weak to be an AlphaZero-style policy net? (measured 2026-09-28)
+
+The question was whether our policy net's plateau is a *representation* limit. Four
+measurements say it is not capacity — it is generalisation and target quality.
+Script: `/workspace/runs/diag/pol_quality.py` (top-1/top-3/CE against the teacher's
+own distributions on `data/teacher_out/val_policy`).
+
+**1. Policy quality is invariant to scale.** All four policy nets we trained sit in
+a 0.7-percentage-point band, spreading probability over ~7 of ~105 legal moves:
+
+| policy net | val loss | top-1 vs teacher | top-3 | own entropy |
+|---|---|---|---|---|
+| v1x (promoted) | 1.8760 | 38.9% | 67.2% | 1.97 nats |
+| sup2 (old 3252) | 1.8858 | 38.6% | 66.1% | 1.91 |
+| full 1.2M steps | 1.8665 | 39.1% | 66.5% | 1.93 |
+| l1 2048 | 1.9321 | 38.4% | 65.2% | 1.97 |
+
+3x the budget, half the width and a different bucket scheme all land in the same
+place. This is a plateau, not an undertrained net.
+
+**2. There is a large gap to the achievable floor.** The teacher's MultiPV-8
+distributions have entropy **1.00 nats** (~2.7 effective moves; ~7.2 moves carry
+nonzero probability out of ~105 legal). That entropy is the irreducible
+cross-entropy. Our nets score **2.41** on the same holdout — **~1.4 nats above the
+floor**.
+
+**3. The architecture can fit far better when it only has to memorise.** The same
+l1-4096 net trained on a single shard reached train CE **0.86** in 4k steps (from
+2.09), i.e. at or below the floor. So the function class *can* express much sharper
+policies. (Caveat: some records may carry one-hot fallback targets, which lowers
+that floor a little; the margin is large enough that the conclusion holds.)
+
+**4. Policy quality does convert to strength, at an estimable rate.** The l1-2048
+policy (38.4% top-1) lost ~35 Elo to the promoted net (38.9%) *despite being
+faster*, so roughly **50-70 Elo per point of top-1 agreement** (one data point,
+confounded with speed — treat as an order of magnitude). Consistently, the
+full-budget policy's +0.2 pp / -0.01 val predicted ~+5 Elo and measured +5.3.
+
+**Reading.** "NNUE cannot represent a good policy" is the wrong diagnosis;
+"this feature set plus these targets generalises poorly for move ranking" fits the
+data. Two causes, both actionable:
+
+- **Inductive bias.** An NNUE hidden layer is a *sum* of per-feature vectors with a
+  single nonlinearity, so it only models the conjunctions the feature set hands it.
+  Our policy features encode the move itself only as a bucket index
+  (type, from, to) plus an SEE-good flag — there are **no move-conditioned
+  features**: not "is the destination defended", not "what would the moved piece
+  then attack", not "distance to the enemy king". A convolutional/residual net gets
+  those interactions from spatial structure for free.
+- **Target quality.** Suisho11 MultiPV-8 at 20k nodes, softmaxed, is a crude policy
+  target: ~7 nonzero moves and 1.0 nat of its own entropy. AlphaZero-style training
+  uses deep MCTS visit counts instead.
+
+**Consequence for the paradigm question (§6).** A policy expressive enough to close
+the 1.4-nat gap is a deeper net, and on CPU that costs nodes — which are worth +212
+Elo per doubling here, against 12.5 µs per expansion at 0.61 expansions/node today.
+So the fix belongs on a GPU, i.e. the dlshogi/JHBR3 design, unless the gain can be
+had from better *features and targets* at the same cost. That is the cheap
+experiment to run first:
+
+1. add move-conditioned policy features (destination defended, capture value,
+   proximity to the enemy king) — same cost class, better bias for the task;
+2. retrain the policy on **visit distributions from our own promoted engine at high
+   node counts** instead of teacher MultiPV-8 softmax (also sidesteps the
+   distillation ceiling of §7C);
+3. Gumbel-style datagen (§7D) to make those visit targets better calibrated at the
+   800-node generation budget.
+
 ## 9. Open questions
 
 - Is the full-budget policy net (+5.3 Elo [−3.7, +14.4], 1,920 pairs) actually
@@ -288,6 +356,9 @@ than we now have.
   multi-threaded profile might expose contention we cannot see.
 - Would a *better* SEE-free bucket scheme keep the policy quality while dropping
   the 13.3%?
+- Is the policy plateau (§8b) broken by move-conditioned features, by better
+  targets, or only by a deeper (GPU) net? The 1.4-nat gap to the floor is the
+  largest single unexploited quantity we measured.
 - Is there a v1 training budget beyond 1.2M steps that still pays? M2 improved
   0.742 (250k) → 0.710 (1.2M); 2M steps was never run.
 
