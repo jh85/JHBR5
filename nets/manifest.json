@@ -1,13 +1,13 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-10T08:07:40.027257+00:00",
+  "updated_utc": "2026-12-10T16:09:40.345376+00:00",
   "architecture": "JHBR5-FS2/MB2 (mirrored 45 king buckets, 8 phase stacks, 430 king-zone/drop-threat features, PolicyNet l1=4096 44,420 mirrored tactical/check-split buckets)",
   "active_best": {
-    "generation": "gen1",
+    "generation": "gen2b",
     "value_net": "nets/best/value.nn",
-    "value_sha256": "981eae8f2585ff4147cdc697bfc49ca0c8780415a0c806b07e249f8f8d649a96",
+    "value_sha256": "209ef73367a5d6ba969408e254da815c312f807caf93ae420bf0a0202d294028",
     "policy_net": "nets/best/policy.nn",
-    "policy_sha256": "fd45f5dba0a9f01714c3a3058fe493c0cc38b06f3ddeb3abb0588fddd249ca31"
+    "policy_sha256": "a86765628afdbb4ab082aaad9fcce6fe533c38781998fbc5a3f598a5540180b4"
   },
   "generations": [
     {
@@ -528,6 +528,374 @@
         },
         "rounds": 9,
         "pairs": 144
+      },
+      "promoted": true
+    },
+    {
+      "id": "gen2",
+      "stage": "Ablation (rejected): 24% raw Suisho cp-scale anchor + 7% balanced perturb + 4k Gen 2 1000-node self-play",
+      "value_net": "nets/gen2/value.nn",
+      "value_sha256": "9f7515515a568e63805e9c702db36f1c7754d4012f89d159bf725c6844a4e0ec",
+      "policy_net": "nets/gen2/policy.nn",
+      "policy_sha256": "45d71ef9791cfe29ff24a90fdc0c334c05a58ffac57d54a1967df78ade088ce3",
+      "val_suisho_fuka": {
+        "value": {
+          "all": {
+            "n": 50000,
+            "wdl_ce": 0.71053,
+            "score_mae": 0.14701,
+            "calib_bias": 0.01565
+          },
+          "quiet": {
+            "n": 4704,
+            "wdl_ce": 0.94283,
+            "score_mae": 0.10026,
+            "calib_bias": 0.02141
+          },
+          "non_quiet": {
+            "n": 45296,
+            "wdl_ce": 0.6864,
+            "score_mae": 0.15186,
+            "calib_bias": 0.01505
+          },
+          "opening": {
+            "n": 5187,
+            "wdl_ce": 1.03939,
+            "score_mae": 0.09402,
+            "calib_bias": 0.01841
+          },
+          "middlegame": {
+            "n": 15808,
+            "wdl_ce": 0.96769,
+            "score_mae": 0.16838,
+            "calib_bias": 0.02083
+          },
+          "endgame": {
+            "n": 29005,
+            "wdl_ce": 0.51156,
+            "score_mae": 0.14484,
+            "calib_bias": 0.01234
+          }
+        },
+        "policy": {
+          "all": {
+            "n": 50000,
+            "top1": 0.4819,
+            "top5": 0.8408,
+            "kl": 0.77664
+          },
+          "board": {
+            "n": 37145,
+            "top1": 0.539,
+            "top5": 0.8826,
+            "kl": 0.68546
+          },
+          "drop": {
+            "n": 12855,
+            "top1": 0.3171,
+            "top5": 0.7202,
+            "kl": 1.04012
+          },
+          "quiet": {
+            "n": 20645,
+            "top1": 0.3327,
+            "top5": 0.7251,
+            "kl": 0.9058
+          },
+          "tactical": {
+            "n": 29355,
+            "top1": 0.5869,
+            "top5": 0.9223,
+            "kl": 0.68581
+          }
+        }
+      },
+      "val_perturb_fuka": {
+        "value": {
+          "all": {
+            "n": 49743,
+            "wdl_ce": 0.52398,
+            "score_mae": 0.1623,
+            "calib_bias": -0.06811
+          },
+          "quiet": {
+            "n": 2200,
+            "wdl_ce": 0.68088,
+            "score_mae": 0.13344,
+            "calib_bias": -0.03683
+          },
+          "non_quiet": {
+            "n": 47543,
+            "wdl_ce": 0.51672,
+            "score_mae": 0.16363,
+            "calib_bias": -0.06956
+          },
+          "opening": {
+            "n": 6301,
+            "wdl_ce": 0.67088,
+            "score_mae": 0.14665,
+            "calib_bias": -0.05936
+          },
+          "middlegame": {
+            "n": 16744,
+            "wdl_ce": 0.63839,
+            "score_mae": 0.20391,
+            "calib_bias": -0.09132
+          },
+          "endgame": {
+            "n": 26698,
+            "wdl_ce": 0.41755,
+            "score_mae": 0.13989,
+            "calib_bias": -0.05562
+          }
+        },
+        "policy": {
+          "all": {
+            "n": 49743,
+            "top1": 0.5319,
+            "top5": 0.8717,
+            "kl": 0.78623
+          },
+          "board": {
+            "n": 39540,
+            "top1": 0.5858,
+            "top5": 0.9021,
+            "kl": 0.71325
+          },
+          "drop": {
+            "n": 10203,
+            "top1": 0.323,
+            "top5": 0.7538,
+            "kl": 1.06904
+          },
+          "quiet": {
+            "n": 11870,
+            "top1": 0.2789,
+            "top5": 0.6874,
+            "kl": 1.0017
+          },
+          "tactical": {
+            "n": 37873,
+            "top1": 0.6112,
+            "top5": 0.9294,
+            "kl": 0.7187
+          }
+        }
+      },
+      "sprt_vs_gen1": {
+        "sprt": {
+          "pairs": 128,
+          "score": 0.4902,
+          "elo": -6.79,
+          "elo_ci95": [
+            -49.41,
+            35.63
+          ],
+          "pentanomial": [
+            32,
+            4,
+            58,
+            5,
+            29
+          ],
+          "llr": -0.72,
+          "lower": -2.944,
+          "upper": 2.944,
+          "elo0": 0.0,
+          "elo1": 20.0,
+          "result": "continue",
+          "wdl_b": [
+            120,
+            11,
+            125
+          ]
+        },
+        "rounds": 8,
+        "pairs": 128
+      },
+      "promoted": false
+    },
+    {
+      "id": "gen2b",
+      "stage": "De-biased pure FukauraOu/Monty-calibrated Gen 2 (3.49M, meanQ=0.5060): 17.4% magnitude-balanced perturbations (meanQ=0.5008) + 4,000 Gen 2 1000-node self-play games (421k pos) + 210k FukauraOu relabel + Gen 1 replay",
+      "value_net": "nets/gen2b/value.nn",
+      "value_sha256": "209ef73367a5d6ba969408e254da815c312f807caf93ae420bf0a0202d294028",
+      "policy_net": "nets/gen2b/policy.nn",
+      "policy_sha256": "a86765628afdbb4ab082aaad9fcce6fe533c38781998fbc5a3f598a5540180b4",
+      "val_suisho_fuka": {
+        "value": {
+          "all": {
+            "n": 50000,
+            "wdl_ce": 0.71592,
+            "score_mae": 0.14796,
+            "calib_bias": 0.01815
+          },
+          "quiet": {
+            "n": 4704,
+            "wdl_ce": 0.94366,
+            "score_mae": 0.09998,
+            "calib_bias": 0.02028
+          },
+          "non_quiet": {
+            "n": 45296,
+            "wdl_ce": 0.69227,
+            "score_mae": 0.15294,
+            "calib_bias": 0.01793
+          },
+          "opening": {
+            "n": 5187,
+            "wdl_ce": 1.04002,
+            "score_mae": 0.09384,
+            "calib_bias": 0.01605
+          },
+          "middlegame": {
+            "n": 15808,
+            "wdl_ce": 0.97599,
+            "score_mae": 0.17048,
+            "calib_bias": 0.02113
+          },
+          "endgame": {
+            "n": 29005,
+            "wdl_ce": 0.51622,
+            "score_mae": 0.14536,
+            "calib_bias": 0.0169
+          }
+        },
+        "policy": {
+          "all": {
+            "n": 50000,
+            "top1": 0.4826,
+            "top5": 0.8405,
+            "kl": 0.7761
+          },
+          "board": {
+            "n": 37145,
+            "top1": 0.5395,
+            "top5": 0.8821,
+            "kl": 0.68499
+          },
+          "drop": {
+            "n": 12855,
+            "top1": 0.3179,
+            "top5": 0.7203,
+            "kl": 1.03936
+          },
+          "quiet": {
+            "n": 20645,
+            "top1": 0.3321,
+            "top5": 0.7245,
+            "kl": 0.907
+          },
+          "tactical": {
+            "n": 29355,
+            "top1": 0.5883,
+            "top5": 0.922,
+            "kl": 0.68404
+          }
+        }
+      },
+      "val_perturb_fuka": {
+        "value": {
+          "all": {
+            "n": 49743,
+            "wdl_ce": 0.51565,
+            "score_mae": 0.15603,
+            "calib_bias": -0.0622
+          },
+          "quiet": {
+            "n": 2200,
+            "wdl_ce": 0.66964,
+            "score_mae": 0.12626,
+            "calib_bias": -0.03665
+          },
+          "non_quiet": {
+            "n": 47543,
+            "wdl_ce": 0.50852,
+            "score_mae": 0.1574,
+            "calib_bias": -0.06338
+          },
+          "opening": {
+            "n": 6301,
+            "wdl_ce": 0.66419,
+            "score_mae": 0.14168,
+            "calib_bias": -0.05927
+          },
+          "middlegame": {
+            "n": 16744,
+            "wdl_ce": 0.62272,
+            "score_mae": 0.19277,
+            "calib_bias": -0.08307
+          },
+          "endgame": {
+            "n": 26698,
+            "wdl_ce": 0.41344,
+            "score_mae": 0.13636,
+            "calib_bias": -0.0498
+          }
+        },
+        "policy": {
+          "all": {
+            "n": 49743,
+            "top1": 0.5328,
+            "top5": 0.8728,
+            "kl": 0.78233
+          },
+          "board": {
+            "n": 39540,
+            "top1": 0.5867,
+            "top5": 0.9029,
+            "kl": 0.70956
+          },
+          "drop": {
+            "n": 10203,
+            "top1": 0.3239,
+            "top5": 0.756,
+            "kl": 1.06437
+          },
+          "quiet": {
+            "n": 11870,
+            "top1": 0.2762,
+            "top5": 0.6878,
+            "kl": 1.00137
+          },
+          "tactical": {
+            "n": 37873,
+            "top1": 0.6132,
+            "top5": 0.9308,
+            "kl": 0.71368
+          }
+        }
+      },
+      "sprt_vs_gen1": {
+        "sprt": {
+          "pairs": 256,
+          "score": 0.542,
+          "elo": 29.25,
+          "elo_ci95": [
+            -2.06,
+            61.04
+          ],
+          "pentanomial": [
+            57,
+            6,
+            111,
+            1,
+            81
+          ],
+          "llr": 2.264,
+          "lower": -2.944,
+          "upper": 2.944,
+          "elo0": -5.0,
+          "elo1": 25.0,
+          "result": "continue",
+          "wdl_b": [
+            273,
+            9,
+            230
+          ]
+        },
+        "rounds": 16,
+        "pairs": 256
       },
       "promoted": true
     }
