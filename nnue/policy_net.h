@@ -55,6 +55,7 @@ class PolicyScratch {
   AlignedBuffer<int16_t> acc_;  // [l1]
   AlignedBuffer<int16_t> hl_;   // [l1 / 2]
   FeatureList<kMaxActivePolicy> feats_;
+  MoveBucketContext mb_ctx_{};
   uint64_t expansions_ = 0, rows_ = 0;
 };
 

@@ -24,13 +24,13 @@ class ValueNet {
   const int16_t* a_b = nullptr;   // [l1]
   const int8_t* b_w = nullptr;    // [kGroupBInputs][l1]
   const int16_t* b_b = nullptr;   // [l1]
-  const int16_t* l2_w = nullptr;  // [kValueL2][3 * l1 / 2]
-  const int16_t* l2_b = nullptr;  // [kValueL2]
-  const float* l3_w = nullptr;    // [kValueL3][kValueL2]
-  const float* l3_b = nullptr;    // [kValueL3]
-  const float* l4_w = nullptr;    // [3][kValueL3]
-  const float* l4_b = nullptr;    // [3]
-  const int16_t* pst = nullptr;   // [kGroupBInputs][3]
+  const int16_t* l2_w = nullptr;  // [kValueStacks][kValueL2][3 * l1 / 2]
+  const int16_t* l2_b = nullptr;  // [kValueStacks][kValueL2]
+  const float* l3_w = nullptr;    // [kValueStacks][kValueL3][kValueL2]
+  const float* l3_b = nullptr;    // [kValueStacks][kValueL3]
+  const float* l4_w = nullptr;    // [kValueStacks][3][kValueL3]
+  const float* l4_b = nullptr;    // [kValueStacks][3]
+  const int16_t* pst = nullptr;   // [kNumSlots][3]
 
  private:
   NetFile file_;
@@ -58,8 +58,8 @@ class ValueScratch {
 
   const ValueNet* net_;
   int l1_;
-  AlignedBuffer<int16_t> cache_acc_;  // [2][81][l1]
-  FrameState state_[2][81];
+  AlignedBuffer<int16_t> cache_acc_;  // [2][kKingBuckets][l1]
+  FrameState state_[2][kKingBuckets];
   AlignedBuffer<int16_t> acc_b_;      // [l1]
   AlignedBuffer<int16_t> act_;        // [3 * l1 / 2]
   FeatureList<128> adds_, subs_;

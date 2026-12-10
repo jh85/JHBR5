@@ -47,6 +47,7 @@ def main():
     pairs = 0
     rnd = 0
     penta = [0, 0, 0, 0, 0]
+    wdl_b = [0, 0, 0]  # W, D, L for candidate B
     os.makedirs(args.output, exist_ok=True)
     while pairs < args.max_pairs:
         rnd += 1
@@ -60,9 +61,9 @@ def main():
             cmd.append("--resume")
         if args.nodes:
             cmd += ["--nodes", str(args.nodes)]
-        if args.byoyomi_ms:
+        if args.byoyomi_ms is not None:
             cmd += ["--byoyomi-ms", str(args.byoyomi_ms)]
-        if args.main_time_ms:
+        if args.main_time_ms is not None:
             cmd += ["--main-time-ms", str(args.main_time_ms)]
         for o in args.option_a + args.option:
             cmd += ["--option-a", o]
@@ -72,12 +73,16 @@ def main():
         subprocess.run(cmd, check=True)
         summary = json.load(open(os.path.join(round_dir, "summary.json")))
         penta = [x + y for x, y in zip(penta, summary["pentanomial_a_points_0_to_2"])]
+        wdl_b[0] += int(summary.get("a_losses", summary.get("b_wins", 0)))
+        wdl_b[1] += int(summary.get("draws", 0))
+        wdl_b[2] += int(summary.get("a_wins", 0))
         r = subprocess.run([sys.executable, os.path.join(HERE, "sprt.py"), "--pentanomial"] + [str(c) for c in penta] +
                            ["--for-b", "--elo0", str(args.elo0), "--elo1", str(args.elo1),
                             "--alpha", str(args.alpha), "--beta", str(args.beta)],
                            capture_output=True, text=True)
-        print(r.stdout.strip(), flush=True)
         verdict = json.loads(r.stdout)
+        verdict["wdl_b"] = wdl_b
+        print(json.dumps(verdict), flush=True)
         json.dump({"sprt": verdict, "rounds": rnd, "pairs": pairs},
                   open(os.path.join(args.output, "sprt.json"), "w"), indent=2)
         if verdict["result"] == "H1":

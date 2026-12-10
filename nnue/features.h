@@ -32,25 +32,44 @@ struct FrameState {
   Bitboard pieces[2][kTypeIds];  // [owner][tid], king rows unused
   uint8_t hand[2][kHandKinds];
   bool initialized = false;
+  bool mirrored = false;
 };
 
-// King square of frame p, in frame p coordinates.
+// King square of frame p, in frame p coordinates (0..80).
 int KingFrameSq(const ShogiBoard& board, Color p);
+
+// Canonical horizontally-mirrored king bucket (0..44) and mirror flag.
+inline int KingBucket(const ShogiBoard& board, Color p, bool* mirror = nullptr) {
+  const int ksq = KingFrameSq(board, p);
+  const bool m = ShouldMirrorKingSq(ksq);
+  if (mirror) *mirror = m;
+  return m ? MirrorSq(ksq) : ksq;
+}
+
+// Phase bucket in [0, kValueStacks) for value-net output stack selection.
+int ValueBucket(const ShogiBoard& board);
+
+// Horizontal mirror flag for policy features and move buckets (stm king file > 4).
+inline bool PolicyMirror(const ShogiBoard& board) {
+  return ShouldMirrorKingSq(KingFrameSq(board, board.side_to_move()));
+}
 
 // Group A, from scratch.
 void GroupAFeatures(const ShogiBoard& board, Color p,
                     FeatureList<kMaxActiveA>* out);
 
 // Group A as a diff against `st` (which is updated to the current board).
-// Row indices already include the king-square base of the current king square
-// (the caller guarantees `st` belongs to that king square).
+// Row indices already include the canonical king bucket base and mirroring
+// (the caller guarantees `st` belongs to that bucket and mirror flag).
 void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
                 FeatureList<128>* adds, FeatureList<128>* subs);
 
-// Group B, from scratch (frame = side to move).
-void GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out);
+// Group B, from scratch (frame = side to move). Returns the number of leading
+// absolute board+hand slot features (all indices < kNumSlots) so ValueScratch
+// can evaluate `pst` without scanning threat/king-zone features.
+int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out);
 
-// Policy inputs (frame = side to move).
+// Policy inputs (horizontally-mirrored stm frame).
 void PolicyFeatures(const ShogiBoard& board,
                     FeatureList<kMaxActivePolicy>* out);
 

@@ -68,8 +68,8 @@ void InitMoveBuckets() {
     g_b.drop_off[h] = running;
     running += dest.PopCount();
   }
-  if (running != kNumBuckets) {
-    std::fprintf(stderr, "nnue: buckets %d != %d\n", running, kNumBuckets);
+  if (running != kBaseBuckets) {
+    std::fprintf(stderr, "nnue: base buckets %d != %d\n", running, kBaseBuckets);
     std::abort();
   }
 
@@ -85,26 +85,127 @@ const void* BucketOffsetsForHash() { return g_offsets_flat; }
 size_t BucketOffsetsBytes() { return sizeof(g_offsets_flat); }
 const BucketTables& Buckets() { return g_b; }
 
-int MoveBucket(const ShogiBoard& board, Move m) {
-  const Color stm = board.side_to_move();
-  const int to = OwnSq(stm, m.to());
+MoveBucketContext MakeMoveBucketContext(const ShogiBoard& board) {
+  MoveBucketContext ctx;
+  ctx.stm = board.side_to_move();
+  ctx.mirror = PolicyMirror(board);
+  ctx.enemy_king = board.king_square(~ctx.stm);
+  ctx.own_king = board.king_square(ctx.stm);
+  ctx.occ = board.occupied();
+  if (ctx.enemy_king.IsValid()) {
+    const int eidx = ctx.enemy_king.as_idx();
+    const Color them = ~ctx.stm;
+    ctx.enemy_king_ring = lczero::ShogiTables::KingEffectBB[eidx];
+    ctx.dc_blockers = board.ComputeBlockersForKing(them) & board.pieces(ctx.stm);
+
+    using namespace lczero::ShogiTables;
+    const Bitboard zero = Bitboard::Zero();
+    const Bitboard lance_att = LanceEffect(them, ctx.enemy_king, ctx.occ);
+    const Bitboard bishop_att = BishopEffect(ctx.enemy_king, ctx.occ);
+    const Bitboard rook_att = RookEffect(ctx.enemy_king, ctx.occ);
+    const Bitboard gold_att = GoldEffectBB[eidx][them];
+
+    ctx.check_sq[lczero::kPawn.idx] = PawnEffectBB[eidx][them];
+    ctx.check_sq[lczero::kLance.idx] = lance_att;
+    ctx.check_sq[lczero::kKnight.idx] = KnightEffectBB[eidx][them];
+    ctx.check_sq[lczero::kSilver.idx] = SilverEffectBB[eidx][them];
+    ctx.check_sq[lczero::kBishop.idx] = bishop_att;
+    ctx.check_sq[lczero::kRook.idx] = rook_att;
+    ctx.check_sq[lczero::kGold.idx] = gold_att;
+    ctx.check_sq[lczero::kProPawn.idx] = gold_att;
+    ctx.check_sq[lczero::kProLance.idx] = gold_att;
+    ctx.check_sq[lczero::kProKnight.idx] = gold_att;
+    ctx.check_sq[lczero::kProSilver.idx] = gold_att;
+    ctx.check_sq[lczero::kHorse.idx] = bishop_att | HorseStepBB[eidx];
+    ctx.check_sq[lczero::kDragon.idx] = rook_att | DragonStepBB[eidx];
+
+    const Bitboard lance_empty = LanceEffect(them, ctx.enemy_king, zero);
+    const Bitboard bishop_empty = BishopEffect(ctx.enemy_king, zero);
+    const Bitboard rook_empty = RookEffect(ctx.enemy_king, zero);
+    ctx.slider_check_empty[lczero::kLance.idx] = lance_empty;
+    ctx.slider_check_empty[lczero::kBishop.idx] = bishop_empty;
+    ctx.slider_check_empty[lczero::kRook.idx] = rook_empty;
+    ctx.slider_check_empty[lczero::kHorse.idx] = bishop_empty;
+    ctx.slider_check_empty[lczero::kDragon.idx] = rook_empty;
+  }
+  if (ctx.own_king.IsValid()) {
+    ctx.own_king_ring = lczero::ShogiTables::KingEffectBB[ctx.own_king.as_idx()];
+  }
+  return ctx;
+}
+
+bool MoveGivesCheck(const ShogiBoard& board, const MoveBucketContext& ctx, Move m) {
+  if (!ctx.enemy_king.IsValid()) return false;
+  const Square to = m.to();
+  if (m.is_drop()) {
+    return ctx.check_sq[m.drop_piece().idx].Test(to);
+  }
+  const Square from = m.from();
+  PieceType pt = board.piece_on(from).GetType();
+  if (m.is_promotion()) pt = pt.Promote();
+  if (ctx.check_sq[pt.idx].Test(to)) return true;
+  // Rare case: slider moves away along the ray from enemy_king, unblocking its own
+  // attack from `from` (e.g., Rook retreats from 5e to 5h with enemy king on 5a).
+  if (ctx.slider_check_empty[pt.idx].Test(to) &&
+      lczero::ShogiTables::BetweenBB[ctx.enemy_king.as_idx()][to.as_idx()].Test(from)) {
+    Bitboard occ_after = ctx.occ;
+    occ_after.Clear(from);
+    if ((lczero::ShogiTables::BetweenBB[ctx.enemy_king.as_idx()][to.as_idx()] & occ_after).Empty()) {
+      return true;
+    }
+  }
+  if (ctx.dc_blockers.Test(from) &&
+      !lczero::ShogiTables::LineBB[ctx.enemy_king.as_idx()][from.as_idx()].Test(to)) {
+    return true;
+  }
+  return false;
+}
+
+bool MoveGivesCheck(const ShogiBoard& board, Move m) {
+  return MoveGivesCheck(board, MakeMoveBucketContext(board), m);
+}
+
+int MoveBucket(const ShogiBoard& board, const MoveBucketContext& ctx, Move m) {
+  const Color stm = ctx.stm;
+  const bool mirror = ctx.mirror;
+  const int to = FrameSqM(stm, m.to(), mirror);
+  const bool check = MoveGivesCheck(board, ctx, m);
   if (m.is_drop()) {
     const int h = m.drop_piece().idx - 1;
     assert(g_b.drop_dest[h].Test(Square::FromIdx(static_cast<uint8_t>(to))));
-    return g_b.drop_off[h] + (g_b.drop_dest[h] & BelowMask(to)).PopCount();
+    const int drop_base =
+        (g_b.drop_off[h] - kBoardBaseBuckets) +
+        (g_b.drop_dest[h] & BelowMask(to)).PopCount();
+    int zone = 0;
+    if (ctx.enemy_king_ring.Test(m.to())) {
+      zone = 1;
+    } else if (ctx.own_king_ring.Test(m.to())) {
+      zone = 2;
+    }
+    const int drop_ctx = zone * 2 + (check ? 1 : 0);
+    return kBoardContextBuckets + drop_ctx * kDropBuckets + drop_base;
   }
   const int tid = TypeId(board.piece_on(m.from()).GetType());
-  const int from = OwnSq(stm, m.from());
+  const int from = FrameSqM(stm, m.from(), mirror);
   const Bitboard& dest = m.is_promotion() ? g_b.promo_dest[tid][from]
                                           : g_b.plain_dest[tid][from];
   const int off = m.is_promotion() ? g_b.promo_off[tid][from]
                                    : g_b.plain_off[tid][from];
   assert(dest.Test(Square::FromIdx(static_cast<uint8_t>(to))));
-  return off + (dest & BelowMask(to)).PopCount();
+  const int board_base = off + (dest & BelowMask(to)).PopCount();
+  return board_base + (check ? kBoardBaseBuckets : 0);
+}
+
+int MoveBucket(const ShogiBoard& board, Move m) {
+  return MoveBucket(board, MakeMoveBucketContext(board), m);
 }
 
 bool MoveSeeGood(const ShogiBoard& board, Move m) {
   return board.SeeGe(m, kSeeThreshold);
+}
+
+int MoveBucketSee(const ShogiBoard& board, const MoveBucketContext& ctx, Move m) {
+  return MoveBucket(board, ctx, m) + (MoveSeeGood(board, m) ? kNumBuckets : 0);
 }
 
 int MoveBucketSee(const ShogiBoard& board, Move m) {

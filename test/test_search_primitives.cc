@@ -150,6 +150,64 @@ void TestSelectedPriorAccumulatesForFpu() {
   Check("initial PUCT selects highest prior", selected == 1);
   Check("selected prior is accumulated for FPU",
         Near(node.visited_nnrate.load(), 0.7f));
+
+  // Subsequent visit to an already-visited child must NOT add its prior again.
+  node.move_count.store(1, std::memory_order_relaxed);
+  node.win.store(0.9f, std::memory_order_relaxed);
+  node.child[1].move_count.store(1, std::memory_order_relaxed);
+  node.child[1].win.store(0.9f, std::memory_order_relaxed);
+  const unsigned second = SelectPuctChild(nullptr, &node, params);
+  Check("re-visiting best child keeps visited_nnrate bounded",
+        second == 1 && Near(node.visited_nnrate.load(), 0.7f));
+}
+
+void TestGiniScalingModulatesExploration() {
+  // Two identical nodes except gini_impurity: low gini (sharp forced move)
+  // exploits child 0 (higher Q), high gini (complex wide position) explores child 1.
+  auto make_node = [](float gini) {
+    auto n = std::make_unique<uct_node_t>();
+    InitNode(n.get(), 2);
+    n->move_count.store(4, std::memory_order_relaxed);
+    n->win.store(2.4f, std::memory_order_relaxed);
+    n->gini_impurity.store(gini, std::memory_order_relaxed);
+    n->child[0].move_count.store(4, std::memory_order_relaxed);
+    n->child[0].win.store(2.8f, std::memory_order_relaxed);  // Q = 0.70
+    n->child[0].nnrate = 0.5f;
+    n->child[1].move_count.store(0, std::memory_order_relaxed);
+    n->child[1].nnrate = 0.20f;  // unvisited, Q = 0.60
+    return n;
+  };
+  PuctParameters params;
+  params.c_init = 0.6f;
+  params.c_base = 19652.0f;
+  params.fpu_reduction = 0.0f;
+  params.gini_base = 0.5f;
+  params.gini_scale = 1.0f;
+
+  auto sharp = make_node(0.05f);  // mult = 0.55 -> s0=0.766 > s1=0.732
+  auto wide = make_node(0.90f);   // mult = 1.40 -> s0=0.868 < s1=0.936
+  Check("low Gini exploits proven move", SelectPuctChild(nullptr, sharp.get(), params) == 0);
+  Check("high Gini explores unvisited candidate", SelectPuctChild(nullptr, wide.get(), params) == 1);
+}
+
+void TestPolicyAwareFpu() {
+  uct_node_t node;
+  InitNode(&node, 2);
+  node.move_count.store(4, std::memory_order_relaxed);
+  node.win.store(2.4f, std::memory_order_relaxed);  // Q = 0.60
+  node.child[0].move_count.store(4, std::memory_order_relaxed);
+  node.child[0].win.store(2.2f, std::memory_order_relaxed);  // Q = 0.55
+  node.child[0].nnrate = 0.9f;
+  node.child[1].move_count.store(0, std::memory_order_relaxed);
+  node.child[1].nnrate = 0.05f;  // low prior unvisited
+
+  PuctParameters params;
+  params.c_init = 0.0f;
+  params.c_base = 3.0e30f;
+  params.fpu_reduction = 0.0f;
+  params.fpu_policy_scale = 0.10f;  // penalizes unvisited child by 0.10*(1-0.05)=0.095 -> Q=0.505 < 0.55
+  Check("policy-aware FPU lowers unvisited low-prior child below visited child",
+        SelectPuctChild(nullptr, &node, params) == 0);
 }
 
 void TestDlshogiExplorationConstant() {
@@ -214,6 +272,8 @@ int main() {
   TestInvalidBackupIsContained();
   TestParentQFpuForUnvisitedChildren();
   TestSelectedPriorAccumulatesForFpu();
+  TestGiniScalingModulatesExploration();
+  TestPolicyAwareFpu();
   TestDlshogiExplorationConstant();
   TestProvenStatePropagation();
 

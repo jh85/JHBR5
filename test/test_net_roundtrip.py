@@ -36,13 +36,21 @@ torch.manual_seed(3)
 sfens = [l.split("\t")[0].strip() for l in open(args.sfens) if l.strip()][:32]
 
 value = ValueNet(256, factorise=True).eval()
-with torch.no_grad():  # make the factoriser and PST non-trivial
+with torch.no_grad():  # make the factorisers, phase deltas and PST non-trivial
     value.p.weight.uniform_(-0.05, 0.05)
+    value.kp.weight.uniform_(-0.05, 0.05)
+    value.kp.weight[-1].zero_()
     value.pst.weight.uniform_(-0.5, 0.5)
-    value.l2.weight.uniform_(-2.0, 2.0)
-policy = PolicyNet(512, see=True).eval()
+    value.l2_shared.weight.uniform_(-1.5, 1.5)
+    value.l2_delta_w.uniform_(-0.5, 0.5)
+    value.l2_delta_b.uniform_(-0.2, 0.2)
+    value.l3_delta_w.uniform_(-0.2, 0.2)
+    value.l4_delta_w.uniform_(-0.2, 0.2)
+policy = PolicyNet(512, see=True, factorise=True).eval()
 with torch.no_grad():
-    policy.out_b.weight.uniform_(-1.0, 1.0)
+    policy.out_w.weight.uniform_(-0.05, 0.05)
+    policy.out_b.weight.uniform_(-0.5, 0.5)
+    policy.base_out_b.weight.uniform_(-0.5, 0.5)
 value.clip_weights()
 policy.clip_weights()
 
@@ -71,8 +79,8 @@ fails = 0
 max_wdl, max_logit, max_wdl_float, max_logit_float = 0.0, 0.0, 0.0, 0.0
 for sfen in sfens:
     e = engine[sfen]
-    a_us, a_them, b = jhbr5.value_features(sfen)
-    ref_wdl, _ = value_forward_q(tv, qb, a_us, a_them, b)
+    a_us, a_them, b, b_slots, v_bucket = jhbr5.value_features(sfen)
+    ref_wdl, _ = value_forward_q(tv, qb, a_us, a_them, b, b_slots, v_bucket)
     d = float(np.abs(ref_wdl - e["wdl"]).max())
     max_wdl = max(max_wdl, d)
     if d > 2e-5:
@@ -82,7 +90,9 @@ for sfen in sfens:
     with torch.no_grad():
         batch = {"a_us_idx": torch.from_numpy(a_us), "a_us_off": torch.tensor([0, len(a_us)]),
                  "a_them_idx": torch.from_numpy(a_them), "a_them_off": torch.tensor([0, len(a_them)]),
-                 "b_idx": torch.from_numpy(b), "b_off": torch.tensor([0, len(b)])}
+                 "b_idx": torch.from_numpy(b), "b_off": torch.tensor([0, len(b)]),
+                 "b_slot_idx": torch.from_numpy(b_slots), "b_slot_off": torch.tensor([0, len(b_slots)]),
+                 "v_bucket": torch.tensor([v_bucket], dtype=torch.long)}
         fl = torch.softmax(value(batch), dim=1)[0].numpy()
     max_wdl_float = max(max_wdl_float, float(np.abs(fl - e["wdl"]).max()))
 
@@ -98,8 +108,9 @@ for sfen in sfens:
             print(f"FAIL logit {sfen} {m}: engine {e['moves'][m]} ref {r}")
     with torch.no_grad():
         hl = pairwise(policy.hidden(torch.from_numpy(p_idx), torch.tensor([0, len(p_idx)])))
-        w = policy.out_w(torch.from_numpy(buckets))
-        fl = ((w * hl).sum(dim=1) + policy.out_b(torch.from_numpy(buckets)).squeeze(1)).numpy()
+        w_eff, b_eff = policy.effective_out()
+        bk_t = torch.from_numpy(buckets)
+        fl = ((w_eff[bk_t] * hl).sum(dim=1) + b_eff[bk_t]).numpy()
     max_logit_float = max(max_logit_float, float(np.abs(fl - np.array([e["moves"][m] for m in moves])).max()))
 
 os.remove(vpath)

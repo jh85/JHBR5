@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
 
   if (Pairs().total != kPairsPerOwner) Fail("pair count", "");
   const BucketTables& bt = Buckets();
-  if (bt.drop_off[kHandKinds - 1] + bt.drop_dest[kHandKinds - 1].PopCount() != kNumBuckets) {
+  if (bt.drop_off[kHandKinds - 1] + bt.drop_dest[kHandKinds - 1].PopCount() != kBaseBuckets) {
     Fail("bucket count", "");
   }
 
@@ -126,12 +126,30 @@ int main(int argc, char** argv) {
     GroupADiff(board, stm, &st, &adds, &subs);
     if (adds.n || subs.n) Fail("A diff idempotent", sfen);
 
-    // Buckets: unique over legal moves, in range, flip invariant (incl. SEE).
+    // ValueBucket in range and flip invariant.
+    const int vb = ValueBucket(board);
+    if (vb < 0 || vb >= kValueStacks) Fail("value bucket range", sfen);
+    if (ValueBucket(flipped) != vb) Fail("value bucket flip invariance", sfen);
+
+    // Buckets: unique over legal moves, in range, flip invariant (incl. SEE),
+    // and MoveGivesCheck matches DoMove oracle.
     MoveList moves = board.GenerateLegalMoves();
+    const MoveBucketContext mb_ctx = MakeMoveBucketContext(board);
     std::vector<int> buckets;
     for (int i = 0; i < moves.size(); ++i) {
       const int bk = MoveBucket(board, moves[i]);
+      if (MoveBucket(board, mb_ctx, moves[i]) != bk) Fail("bucket ctx parity", sfen);
       if (bk < 0 || bk >= kNumBuckets) Fail("bucket range", sfen);
+      if (BaseBucketOf(bk) < 0 || BaseBucketOf(bk) >= kBaseBuckets) Fail("base bucket range", sfen);
+      // Verify MoveGivesCheck against DoMove oracle when enemy king exists and is not already in check.
+      if (board.king_square(~stm).IsValid() && !board.InCheck(~stm)) {
+        lczero::ShogiBoard tmp = board;
+        tmp.DoMove(moves[i]);
+        const bool oracle_chk = tmp.InCheck();
+        if (MoveGivesCheck(board, mb_ctx, moves[i]) != oracle_chk) {
+          Fail("MoveGivesCheck oracle " + moves[i].ToString(), sfen);
+        }
+      }
       buckets.push_back(bk);
       Move fm = moves[i];
       fm.Flip();
@@ -140,6 +158,7 @@ int main(int argc, char** argv) {
       if (MoveSeeGood(flipped, fm) != MoveSeeGood(board, moves[i])) ++see_mismatch;
       const int sb = MoveBucketSee(board, moves[i]);
       if (sb < 0 || sb >= kNumBucketsSee) Fail("see bucket range", sfen);
+      if (BaseBucketOf(sb) != BaseBucketOf(bk)) Fail("base bucket see parity", sfen);
     }
     std::sort(buckets.begin(), buckets.end());
     if (std::adjacent_find(buckets.begin(), buckets.end()) != buckets.end()) {

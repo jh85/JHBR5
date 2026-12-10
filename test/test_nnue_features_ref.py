@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Pure-Python reference for the JHBR5 NNUE feature and move-bucket mappings.
+"""Pure-Python reference for the JHBR5 NNUE (FS2 / MB2) feature and move-bucket mappings.
 
 This file deliberately shares no code with the engine: it has its own sfen
-parser, attack generator and table construction, written from docs/DESIGN.md
-sections 2-4. It runs `dump_nnue_features` on a position file and checks every
-feature index and bucket bit-for-bit. It also recomputes the feature-set id.
+parser, attack generator and table construction. It runs `dump_nnue_features`
+on a position file and checks every feature index and bucket bit-for-bit.
+It also recomputes the feature-set id.
 
 Usage: test_nnue_features_ref.py <dump_nnue_features binary> <sfen file>
 """
@@ -18,15 +18,33 @@ CHAR_TO_IDX = {"P": 1, "L": 2, "N": 3, "S": 4, "B": 5, "R": 6, "G": 7, "K": 8}
 HAND_MAX = [18, 4, 4, 4, 2, 2, 4]
 HAND_OFF = [0, 18, 22, 26, 30, 32, 34]
 NUM_SLOTS = 76 + 2 * 14 * 81
+KING_BUCKETS = 45
+VALUE_STACKS = 8
 PAIRS_PER_OWNER = 8228
 THREAT_CLASSES = 16
-GROUP_A = 81 * NUM_SLOTS
-GROUP_B = NUM_SLOTS + 2 * PAIRS_PER_OWNER * THREAT_CLASSES
+KING_ZONE_OFF = NUM_SLOTS + 2 * PAIRS_PER_OWNER * THREAT_CLASSES
+KING_ZONE_INPUTS = 128 + 18 + 4 + 224 + 56
+GROUP_A = KING_BUCKETS * NUM_SLOTS
+GROUP_B = KING_ZONE_OFF + KING_ZONE_INPUTS
+
 POLICY_BOARD = 2 * 14 * 81 * 4
-POLICY_INPUTS = POLICY_BOARD + 76
-NUM_BUCKETS = 10043
+POLICY_HAND_OFF = POLICY_BOARD
+POLICY_OWN_KING_OFF = POLICY_HAND_OFF + 76
+POLICY_OPP_KING_OFF = POLICY_OWN_KING_OFF + 700
+POLICY_CHECK_OFF = POLICY_OPP_KING_OFF + 700
+POLICY_RING_OFF = POLICY_CHECK_OFF + 31
+POLICY_CHECK_DROP_OFF = POLICY_RING_OFF + 128
+POLICY_DROP_RING_OFF = POLICY_CHECK_DROP_OFF + 56
+POLICY_INPUTS = POLICY_DROP_RING_OFF + 56
+
+BOARD_BASE_BUCKETS = 8115 + 1397
+DROP_BUCKETS = 531
+BASE_BUCKETS = BOARD_BASE_BUCKETS + DROP_BUCKETS
+BOARD_CTX_BUCKETS = 2 * BOARD_BASE_BUCKETS
+NUM_BUCKETS = BOARD_CTX_BUCKETS + 6 * DROP_BUCKETS
 SEE_THRESHOLD = -90
 CLS = {0: 7, 1: 0, 2: 1, 3: 2, 4: 3, 5: 5, 6: 6, 7: 4, 8: 4, 9: 4, 10: 4, 11: 4, 12: 5, 13: 6}
+RING_DIRS = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
 
 
 def tid(idx):
@@ -39,6 +57,20 @@ def sq_of(file, rank):
 
 def frame_sq(p, sq):
     return sq if p == BLACK else 80 - sq
+
+
+def mirror_sq(sq):
+    f, r = divmod(sq, 9)
+    return (8 - f) * 9 + r
+
+
+def should_mirror(ksq):
+    return (ksq // 9) > 4
+
+
+def frame_sq_m(p, sq, mirror):
+    f = frame_sq(p, sq)
+    return mirror_sq(f) if mirror else f
 
 
 # --- attacks -----------------------------------------------------------------
@@ -93,7 +125,7 @@ def attacks(idx, color, sq, occ):
 
 # --- tables ------------------------------------------------------------------
 def build_tables():
-    dest = [[attacks(9 if t == 0 else 0, BLACK, s, set()) if False else None for s in range(81)] for t in range(14)]
+    dest = [[None for _ in range(81)] for _ in range(14)]
     off = [[0] * 81 for _ in range(14)]
     running = 0
     for t in range(14):
@@ -126,7 +158,7 @@ def build_tables():
             if 1 <= t <= 6:
                 d = set(dest[t][s]) if s in zone else set(dest[t][s]) & zone
             promo[t].append(d); promo_off[t].append(running); running += len(d)
-    assert running == 8115 + 1397, running
+    assert running == BOARD_BASE_BUCKETS, running
     drop, drop_off = [], []
     allsq = set(range(81))
     for h in range(7):
@@ -136,7 +168,7 @@ def build_tables():
         if h == 2:
             d -= rank01
         drop.append(d); drop_off.append(running); running += len(d)
-    assert running == NUM_BUCKETS, running
+    assert running == BASE_BUCKETS, running
     return dict(dest=dest, off=off, plain=plain, plain_off=plain_off, promo=promo,
                 promo_off=promo_off, drop=drop, drop_off=drop_off)
 
@@ -162,8 +194,9 @@ def fnv1a(h, data):
 
 def feature_set_id():
     h = 2166136261
-    h = fnv1a(h, b"JHBR5-FS1")
-    for v in (NUM_SLOTS, GROUP_A, GROUP_B, POLICY_INPUTS, THREAT_CLASSES):
+    h = fnv1a(h, b"JHBR5-FS2")
+    for v in (KING_BUCKETS, VALUE_STACKS, NUM_SLOTS, GROUP_A, GROUP_B,
+              KING_ZONE_INPUTS, POLICY_INPUTS, THREAT_CLASSES):
         h = fnv1a(h, struct.pack("<i", v))
     flat = b"".join(struct.pack("<i", T["off"][t][s]) for t in range(14) for s in range(81))
     return fnv1a(h, flat)
@@ -214,6 +247,13 @@ class Pos:
                 out |= attacks(idx, c, s, self.occ)
         return out
 
+    def attackers_to(self, target_sq, color):
+        out = set()
+        for s, (c, idx) in self.board.items():
+            if c == color and target_sq in attacks(idx, c, s, self.occ):
+                out.add(s)
+        return out
+
 
 def slot(owner, t, fsq):
     return 76 + (owner * 14 + t) * 81 + fsq
@@ -223,13 +263,35 @@ def hand_slot(owner, h, k):
     return owner * 38 + HAND_OFF[h] + k - 1
 
 
+def ring_state(pos, kc, rsq, att_enemy, att_def):
+    if rsq in pos.board:
+        c, _ = pos.board[rsq]
+        if c == kc:
+            return 2 if rsq in att_enemy else 1
+        return 3
+    return 4 + (2 if rsq in att_enemy else 0) + (1 if rsq in att_def else 0)
+
+
+def best_check_drop_state(chk_sq, att_enemy, att_def):
+    if chk_sq & (att_enemy - att_def):
+        return 3
+    if chk_sq & (att_enemy & att_def):
+        return 2
+    if chk_sq - att_enemy - att_def:
+        return 1
+    return 0
+
+
 def group_a(pos, p):
-    base = (frame_sq(p, pos.king[p]) if p in pos.king else 0) * NUM_SLOTS
+    ksq = frame_sq(p, pos.king[p]) if p in pos.king else 0
+    mir = should_mirror(ksq)
+    kb = mirror_sq(ksq) if mir else ksq
+    base = kb * NUM_SLOTS
     out = []
     for s, (c, idx) in pos.board.items():
         if idx == 8:
             continue
-        out.append(base + slot(int(c != p), tid(idx), frame_sq(p, s)))
+        out.append(base + slot(int(c != p), tid(idx), frame_sq_m(p, s, mir)))
     for c in (BLACK, WHITE):
         for h in range(7):
             for k in range(1, pos.hand[c][h] + 1):
@@ -254,21 +316,128 @@ def group_b(pos):
             cls = (8 if tc != stm else 0) + CLS[tid(tidx)]
             pair = pair_index(tid(idx), frame_sq(c, s), frame_sq(c, to))
             out.append(NUM_SLOTS + ((owner * PAIRS_PER_OWNER + pair) * THREAT_CLASSES + cls))
+
+    att_by = {BLACK: pos.attacked_by(BLACK), WHITE: pos.attacked_by(WHITE)}
+    all_sq = set(range(81))
+    empty_sq = all_sq - pos.occ
+    for ko in (0, 1):
+        kc = stm if ko == 0 else 1 - stm
+        atk = 1 - kc
+        if kc not in pos.king:
+            continue
+        ksq = pos.king[kc]
+        att_enemy = att_by[atk]
+        att_def = att_by[kc]
+        own_k = frame_sq(kc, ksq)
+        kf, kr = divmod(own_k, 9)
+        esc = 0
+        for d, (df, dr) in enumerate(RING_DIRS):
+            nf, nr = kf + df, kr + dr
+            if 0 <= nf < 9 and 0 <= nr < 9:
+                fsq = sq_of(nf, nr)
+                rsq = fsq if kc == BLACK else 80 - fsq
+                st = ring_state(pos, kc, rsq, att_enemy, att_def)
+                if not (rsq in pos.board and pos.board[rsq][0] == kc) and rsq not in att_enemy:
+                    esc += 1
+                if st >= 6:
+                    undef = 1 if st == 6 else 0
+                    for h in range(7):
+                        if pos.hand[atk][h] > 0:
+                            out.append(KING_ZONE_OFF + 150 + (((ko * 7 + h) * 8 + d) * 2 + undef))
+            else:
+                st = 0
+            out.append(KING_ZONE_OFF + (ko * 8 + d) * 8 + st)
+        out.append(KING_ZONE_OFF + 128 + ko * 9 + esc)
+        checkers = pos.attackers_to(ksq, atk)
+        if checkers:
+            out.append(KING_ZONE_OFF + 146 + ko * 2 + (1 if len(checkers) > 1 else 0))
+        for h in range(7):
+            if pos.hand[atk][h] == 0:
+                continue
+            chk_sq = attacks(h + 1, kc, ksq, pos.occ) & empty_sq
+            if chk_sq:
+                best = best_check_drop_state(chk_sq, att_enemy, att_def)
+                out.append(KING_ZONE_OFF + 374 + (ko * 7 + h) * 4 + best)
     return sorted(out)
 
 
 def policy(pos):
     stm = pos.stm
+    own_ksq = pos.king.get(stm)
+    opp_ksq = pos.king.get(1 - stm)
+    mir = should_mirror(frame_sq(stm, own_ksq) if own_ksq is not None else 0)
     att = pos.attacked_by(1 - stm)
     dfd = pos.attacked_by(stm)
+    own_km = frame_sq_m(stm, own_ksq, mir) if own_ksq is not None else None
+    opp_km = frame_sq_m(stm, opp_ksq, mir) if opp_ksq is not None else None
     out = []
     for s, (c, idx) in pos.board.items():
+        owner = int(c != stm)
+        t = tid(idx)
+        msq = frame_sq_m(stm, s, mir)
         flags = (1 if s in att else 0) + (2 if s in dfd else 0)
-        out.append((int(c != stm) * 14 + tid(idx)) * 81 + frame_sq(stm, s) + 2268 * flags)
+        out.append((owner * 14 + t) * 81 + msq + 2268 * flags)
+        sf, sr = divmod(msq, 9)
+        if own_km is not None and s != own_ksq:
+            df, dr = sf - own_km // 9, sr - own_km % 9
+            if -2 <= df <= 2 and -2 <= dr <= 2:
+                out.append(POLICY_OWN_KING_OFF + (owner * 14 + t) * 25 + (df + 2) * 5 + (dr + 2))
+        if opp_km is not None and s != opp_ksq:
+            df, dr = sf - opp_km // 9, sr - opp_km % 9
+            if -2 <= df <= 2 and -2 <= dr <= 2:
+                out.append(POLICY_OPP_KING_OFF + (owner * 14 + t) * 25 + (df + 2) * 5 + (dr + 2))
     for c in (BLACK, WHITE):
         for h in range(7):
             for k in range(1, pos.hand[c][h] + 1):
-                out.append(POLICY_BOARD + hand_slot(int(c != stm), h, k))
+                out.append(POLICY_HAND_OFF + hand_slot(int(c != stm), h, k))
+    if own_ksq is not None:
+        checkers = pos.attackers_to(own_ksq, 1 - stm)
+        out.append(POLICY_CHECK_OFF + min(len(checkers), 2))
+        own_ring = attacks(8, BLACK, own_ksq, set())
+        seen = set()
+        for csq in checkers:
+            ct = tid(pos.board[csq][1])
+            is_far = 0 if csq in own_ring else 1
+            code = ct * 2 + is_far
+            if code not in seen:
+                seen.add(code)
+                out.append(POLICY_CHECK_OFF + 3 + code)
+    else:
+        out.append(POLICY_CHECK_OFF + 0)
+
+    empty_sq = set(range(81)) - pos.occ
+    for ko in (0, 1):
+        kc = stm if ko == 0 else 1 - stm
+        atk = 1 - kc
+        ksq = own_ksq if ko == 0 else opp_ksq
+        if ksq is None:
+            continue
+        mksq = own_km if ko == 0 else opp_km
+        kf, kr = divmod(mksq, 9)
+        dr_sign = 1 if ko == 0 else -1
+        att_enemy = att if ko == 0 else dfd
+        att_def = dfd if ko == 0 else att
+        for d, (df, dr) in enumerate(RING_DIRS):
+            nf, nr = kf + df, kr + dr * dr_sign
+            if 0 <= nf < 9 and 0 <= nr < 9:
+                mf = sq_of(nf, nr)
+                fsq = mirror_sq(mf) if mir else mf
+                rsq = fsq if stm == BLACK else 80 - fsq
+                st = ring_state(pos, kc, rsq, att_enemy, att_def)
+                if ko == 1 and st >= 6:
+                    for h in range(7):
+                        if pos.hand[atk][h] > 0:
+                            out.append(POLICY_DROP_RING_OFF + h * 8 + d)
+            else:
+                st = 0
+            out.append(POLICY_RING_OFF + (ko * 8 + d) * 8 + st)
+        for h in range(7):
+            if pos.hand[atk][h] == 0:
+                continue
+            chk_sq = attacks(h + 1, kc, ksq, pos.occ) & empty_sq
+            if chk_sq:
+                best = best_check_drop_state(chk_sq, att_enemy, att_def)
+                out.append(POLICY_CHECK_DROP_OFF + (ko * 7 + h) * 4 + best)
     return sorted(out)
 
 
@@ -276,19 +445,56 @@ def parse_usi_sq(s):
     return sq_of(int(s[0]) - 1, ord(s[1]) - ord("a"))
 
 
+def move_gives_check(pos, usi):
+    stm = pos.stm
+    eks = pos.king.get(1 - stm)
+    if eks is None:
+        return False
+    if usi[1] == "*":
+        idx = CHAR_TO_IDX[usi[0]]
+        to_real = parse_usi_sq(usi[2:4])
+        return eks in attacks(idx, stm, to_real, pos.occ)
+    frm_real = parse_usi_sq(usi[0:2])
+    to_real = parse_usi_sq(usi[2:4])
+    idx = pos.board[frm_real][1]
+    if usi.endswith("+"):
+        idx |= 8
+    occ2 = (pos.occ - {frm_real}) | {to_real}
+    if eks in attacks(idx, stm, to_real, occ2):
+        return True
+    # Check discovered check by any other piece of stm on occ2 (that did not already attack eks).
+    for s, (c, pidx) in pos.board.items():
+        if c == stm and s != frm_real and eks in attacks(pidx, stm, s, occ2) and eks not in attacks(pidx, stm, s, pos.occ):
+            return True
+    return False
+
+
 def bucket(pos, usi):
     stm = pos.stm
+    own_ksq = pos.king.get(stm)
+    opp_ksq = pos.king.get(1 - stm)
+    mir = should_mirror(frame_sq(stm, own_ksq) if own_ksq is not None else 0)
+    chk = move_gives_check(pos, usi)
     if usi[1] == "*":
         h = CHAR_TO_IDX[usi[0]] - 1
-        to = frame_sq(stm, parse_usi_sq(usi[2:4]))
-        return T["drop_off"][h] + rank_in(T["drop"][h], to)
-    frm = parse_usi_sq(usi[0:2])
-    to = frame_sq(stm, parse_usi_sq(usi[2:4]))
-    t = tid(pos.board[frm][1])
-    frm = frame_sq(stm, frm)
+        to_real = parse_usi_sq(usi[2:4])
+        to = frame_sq_m(stm, to_real, mir)
+        drop_base = (T["drop_off"][h] - BOARD_BASE_BUCKETS) + rank_in(T["drop"][h], to)
+        opp_ring = attacks(8, BLACK, opp_ksq, set()) if opp_ksq is not None else set()
+        own_ring = attacks(8, BLACK, own_ksq, set()) if own_ksq is not None else set()
+        zone = 1 if to_real in opp_ring else (2 if to_real in own_ring else 0)
+        ctx = zone * 2 + (1 if chk else 0)
+        return BOARD_CTX_BUCKETS + ctx * DROP_BUCKETS + drop_base
+    frm_real = parse_usi_sq(usi[0:2])
+    to_real = parse_usi_sq(usi[2:4])
+    to = frame_sq_m(stm, to_real, mir)
+    t = tid(pos.board[frm_real][1])
+    frm = frame_sq_m(stm, frm_real, mir)
     if usi.endswith("+"):
-        return T["promo_off"][t][frm] + rank_in(T["promo"][t][frm], to)
-    return T["plain_off"][t][frm] + rank_in(T["plain"][t][frm], to)
+        base = T["promo_off"][t][frm] + rank_in(T["promo"][t][frm], to)
+    else:
+        base = T["plain_off"][t][frm] + rank_in(T["plain"][t][frm], to)
+    return base + (BOARD_BASE_BUCKETS if chk else 0)
 
 
 def main():

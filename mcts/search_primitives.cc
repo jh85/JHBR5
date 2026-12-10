@@ -65,14 +65,19 @@ unsigned SelectPuctChild(child_node_t* parent, uct_node_t* current,
       std::max(0, current->move_count.load(std::memory_order_acquire));
   const float sum_win = current->win.load(std::memory_order_acquire);
   const float sqrt_sum = std::sqrt(static_cast<float>(sum));
-  const float c =
-      params.c_init +
-      std::log((static_cast<float>(sum) + params.c_base + 1.0f) /
-               params.c_base);
-  const float visited =
-      current->visited_nnrate.load(std::memory_order_acquire);
-  const float fpu =
-      params.fpu_reduction * std::sqrt(std::max(visited, 0.0f));
+  float c = params.c_init +
+            std::log((static_cast<float>(sum) + params.c_base + 1.0f) /
+                     params.c_base);
+  if (params.gini_scale != 0.0f) {
+    const float g = std::clamp(
+        current->gini_impurity.load(std::memory_order_acquire), 0.0f, 1.0f);
+    const float mult = std::clamp(params.gini_base + params.gini_scale * g,
+                                  params.gini_min, params.gini_max);
+    c *= mult;
+  }
+  const float visited = std::clamp(
+      current->visited_nnrate.load(std::memory_order_acquire), 0.0f, 1.0f);
+  const float fpu = params.fpu_reduction * std::sqrt(visited);
   const float parent_q =
       sum > 0 && sum_win > 0.0f
           ? std::max(0.0f, sum_win / static_cast<float>(sum) - fpu)
@@ -81,6 +86,7 @@ unsigned SelectPuctChild(child_node_t* parent, uct_node_t* current,
 
   float best_score = -std::numeric_limits<float>::infinity();
   unsigned best = 0;
+  bool best_was_unvisited = false;
   bool all_children_win = true;
   bool all_children_win_or_draw = true;
   bool has_draw = false;
@@ -111,7 +117,10 @@ unsigned SelectPuctChild(child_node_t* parent, uct_node_t* current,
     float q;
     float u;
     if (move_count == 0) {
-      q = parent_q;
+      q = params.fpu_policy_scale != 0.0f
+              ? std::max(0.0f, parent_q - params.fpu_policy_scale *
+                                              (1.0f - child.nnrate))
+              : parent_q;
       u = init_u;
     } else {
       q = child.win.load(std::memory_order_acquire) /
@@ -123,6 +132,7 @@ unsigned SelectPuctChild(child_node_t* parent, uct_node_t* current,
     if (score > best_score) {
       best_score = score;
       best = static_cast<unsigned>(i);
+      best_was_unvisited = (move_count == 0);
     }
   }
 
@@ -130,7 +140,9 @@ unsigned SelectPuctChild(child_node_t* parent, uct_node_t* current,
     if (parent) parent->SetLose();
   } else if (all_children_win_or_draw && has_draw) {
     if (parent) parent->SetDraw();
-  } else {
+  } else if (best_was_unvisited) {
+    // Only accumulate each distinct child's prior on its first visit so
+    // visited_nnrate stays in [0, 1] instead of growing unboundedly.
     AtomicFetchAdd(&current->visited_nnrate, current->child[best].nnrate);
   }
 

@@ -131,13 +131,15 @@ struct uct_node_t {
   void CreateSingleChildNode(lczero::Move move);
   uct_node_t* ReleaseChildrenExceptOne(lczero::Move move);
 
-  std::atomic<uint8_t> state{kFresh};
   std::atomic<int> move_count{0};
   std::atomic<float> win{0.0f};
   std::atomic<float> visited_nnrate{0.0f};
+  std::atomic<float> gini_impurity{0.0f};
   short child_num = 0;
+  std::atomic<uint8_t> state{kFresh};
   std::unique_ptr<child_node_t[]> child;
 };
+static_assert(sizeof(uct_node_t) <= 32, "uct_node_t grew; check the layout");
 
 class NodeTree {
  public:

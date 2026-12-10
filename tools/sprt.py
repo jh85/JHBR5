@@ -40,6 +40,27 @@ def gsprt_llr(pentanomial, elo0, elo1):
     return n * (s1 - s0) * (2.0 * mean - s0 - s1) / (2.0 * var)
 
 
+def score_to_elo(s):
+    s = min(max(s, 1e-6), 1.0 - 1e-6)
+    return -400.0 * math.log10(1.0 / s - 1.0)
+
+
+def pentanomial_stats(pentanomial):
+    """Return (pairs, mean_score, elo, elo_ci95_lo, elo_ci95_hi) from pentanomial counts."""
+    n = sum(pentanomial)
+    if n == 0:
+        return 0, 0.5, 0.0, 0.0, 0.0
+    outcomes = [0.0, 0.25, 0.5, 0.75, 1.0]
+    probs = [c / n for c in pentanomial]
+    mean = sum(p * x for p, x in zip(probs, outcomes))
+    var = sum(p * (x - mean) ** 2 for p, x in zip(probs, outcomes))
+    se = math.sqrt(var / n) if n > 0 else 0.0
+    elo = score_to_elo(mean)
+    lo = score_to_elo(mean - 1.96 * se)
+    hi = score_to_elo(mean + 1.96 * se)
+    return n, mean, elo, lo, hi
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--summary", help="summary.json from strength_test.py")
@@ -62,10 +83,11 @@ def main():
     llr = gsprt_llr(penta, args.elo0, args.elo1)
     lower = math.log(args.beta / (1.0 - args.alpha))
     upper = math.log((1.0 - args.beta) / args.alpha)
-    n = sum(penta)
-    score = sum(c * x for c, x in zip(penta, [0.0, 0.25, 0.5, 0.75, 1.0])) / n if n else 0.5
+    n, score, elo, elo_lo, elo_hi = pentanomial_stats(penta)
     status = "H1" if llr >= upper else ("H0" if llr <= lower else "continue")
-    print(json.dumps({"pairs": n, "score": round(score, 4), "pentanomial": penta, "llr": round(llr, 3),
+    print(json.dumps({"pairs": n, "score": round(score, 4), "elo": round(elo, 2),
+                      "elo_ci95": [round(elo_lo, 2), round(elo_hi, 2)],
+                      "pentanomial": penta, "llr": round(llr, 3),
                       "lower": round(lower, 3), "upper": round(upper, 3), "elo0": args.elo0, "elo1": args.elo1,
                       "result": status}))
     return {"H1": 0, "H0": 1, "continue": 2}[status]

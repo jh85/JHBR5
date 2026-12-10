@@ -28,7 +28,7 @@ def load_checkpoint(path):
     if ck["net"] == "value":
         model = ValueNet(ck["l1"], factorise=ck.get("factorise", True))
     else:
-        model = PolicyNet(ck["l1"], see=ck.get("see", True))
+        model = PolicyNet(ck["l1"], see=ck.get("see", True), factorise=ck.get("factorise", True))
     model.load_state_dict(ck["state_dict"])
     model.eval()
     return ck, model
@@ -38,7 +38,7 @@ def export_value(model, out_path, calib_sfens, max_qb=1024):
     feats = [jhbr5.value_features(s) for s in calib_sfens]
     qb = calibrate_qb(model, feats, max_qb=max_qb)
     t = quantize_value(model, qb)
-    jhbr5.write_net(out_path, jhbr5.NET_KIND_VALUE, [model.l1, model.l1, model.l1, 0],
+    jhbr5.write_net(out_path, jhbr5.NET_KIND_VALUE, [model.l1, model.l1, model.l1, model.num_stacks],
                     jhbr5.VALUE_L2, jhbr5.VALUE_L3, jhbr5.QA, qb, jhbr5.Q_PST, False, t)
     return qb
 

@@ -121,10 +121,17 @@ def main():
         if have_incumbent:
             match_dir = os.path.join(gen, "test", "match")
             common = ["--engine-a", engine, "--engine-b", engine, "--openings", cfg["openings"],
-                      "--nodes", str(t.get("nodes", 5000)), "--seed", str(seed), "--output", match_dir,
+                      "--seed", str(seed), "--output", match_dir,
                       "--option-a", f"ValueNet={os.path.join(best, 'value.nn')}", "--option-a", f"PolicyNet={os.path.join(best, 'policy.nn')}",
                       "--option-b", f"ValueNet={cand_v}", "--option-b", f"PolicyNet={cand_p}",
                       "--option-a", f"Threads={t.get('threads', 4)}", "--option-b", f"Threads={t.get('threads', 4)}"]
+            if "byoyomi_ms" in t or "main_time_ms" in t:
+                if "main_time_ms" in t:
+                    common += ["--main-time-ms", str(t["main_time_ms"])]
+                if "byoyomi_ms" in t:
+                    common += ["--byoyomi-ms", str(t["byoyomi_ms"])]
+            else:
+                common += ["--nodes", str(t.get("nodes", 5000))]
             for k, v in t.get("engine_options", {}).items():
                 common += ["--option-a", f"{k}={v}", "--option-b", f"{k}={v}"]
             if t.get("gate", "score") == "sprt":

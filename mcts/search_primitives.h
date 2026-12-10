@@ -12,12 +12,19 @@ struct trajectory_t {
   unsigned child_idx = 0;
 };
 
-// Parameters needed by dlshogi's PUCT/FPU selection rule. Root and non-root
-// constants are selected by the caller before invoking SelectPuctChild().
+// Parameters needed by Monty/dlshogi PUCT + Gini + FPU selection. Root and
+// non-root constants are selected by the caller before invoking SelectPuctChild().
 struct PuctParameters {
   float c_init = 1.25f;
   float c_base = 19652.0f;
   float fpu_reduction = 0.0f;
+  float fpu_policy_scale = 0.0f;
+  // Gini-impurity cpuct scaling: when gini_scale > 0, c is multiplied by
+  // clamp(gini_base + gini_scale * gini_impurity, gini_min, gini_max).
+  float gini_scale = 0.0f;
+  float gini_base = 1.0f;
+  float gini_min = 0.25f;
+  float gini_max = 2.5f;
 };
 
 // Outcome from the perspective of the player who traversed an edge. The

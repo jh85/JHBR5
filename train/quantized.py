@@ -22,29 +22,34 @@ def _q(t, scale, dtype, lo, hi):
 
 def quantize_value(model, qb):
     l1 = model.l1
+    S = model.num_stacks
     a_w = model.folded_a_weight()
+    l2_w, l2_b = model.folded_l2()
+    l3_w, l3_b = model.folded_l3()
+    l4_w, l4_b = model.folded_l4()
     return {
         "a_w": _q(a_w, QA, np.int8, -127, 127),
         "a_b": _q(model.a.bias, QA, np.int16, -32767, 32767),
         "b_w": _q(model.b.emb.weight, QA, np.int8, -127, 127),
         "b_b": _q(model.b.bias, QA, np.int16, -32767, 32767),
-        "l2_w": _q(model.l2.weight, qb, np.int16, -32767, 32767).reshape(jhbr5.VALUE_L2, 3 * l1 // 2),
-        "l2_b": _q(model.l2.bias, qb, np.int16, -32767, 32767),
-        "l3_w": model.l3.weight.detach().cpu().numpy().astype(np.float32),
-        "l3_b": model.l3.bias.detach().cpu().numpy().astype(np.float32),
-        "l4_w": model.l4.weight.detach().cpu().numpy().astype(np.float32),
-        "l4_b": model.l4.bias.detach().cpu().numpy().astype(np.float32),
+        "l2_w": _q(l2_w, qb, np.int16, -32767, 32767).reshape(S, jhbr5.VALUE_L2, 3 * l1 // 2),
+        "l2_b": _q(l2_b, qb, np.int16, -32767, 32767).reshape(S, jhbr5.VALUE_L2),
+        "l3_w": l3_w.cpu().numpy().astype(np.float32).reshape(S, jhbr5.VALUE_L3, jhbr5.VALUE_L2),
+        "l3_b": l3_b.cpu().numpy().astype(np.float32).reshape(S, jhbr5.VALUE_L3),
+        "l4_w": l4_w.cpu().numpy().astype(np.float32).reshape(S, 3, jhbr5.VALUE_L3),
+        "l4_b": l4_b.cpu().numpy().astype(np.float32).reshape(S, 3),
         "pst": _q(model.pst.weight, Q_PST, np.int16, -32767, 32767),
     }
 
 
 def quantize_policy(model):
     l1 = model.l1
+    out_w, out_b = model.folded_out()
     return {
         "l1_w": _q(model.hidden.emb.weight, QA, np.int8, -127, 127),
         "l1_b": _q(model.hidden.bias, QA, np.int16, -32767, 32767),
-        "out_w": _q(model.out_w.weight, QA, np.int8, -127, 127).reshape(model.rows, l1 // 2),
-        "out_b": _q(model.out_b.weight, QA, np.int16, -32767, 32767).reshape(model.rows),
+        "out_w": _q(out_w, QA, np.int8, -127, 127).reshape(model.rows, l1 // 2),
+        "out_b": _q(out_b, QA, np.int16, -32767, 32767).reshape(model.rows),
     }
 
 
@@ -65,22 +70,18 @@ def _screlu(x):
     return np.clip(x, 0.0, 1.0) ** 2
 
 
-def value_forward_q(t, qb, a_us, a_them, b_idx):
+def value_forward_q(t, qb, a_us, a_them, b_idx, b_slot_idx, v_bucket):
     """Integer reference; returns (win, draw, loss) as float32 and the raw L2 sums."""
     act = np.concatenate([_pairwise(_acc(t["a_w"], t["a_b"], a_us), 0),
                           _pairwise(_acc(t["a_w"], t["a_b"], a_them), 0),
                           _pairwise(_acc(t["b_w"], t["b_b"], b_idx), 0)]).astype(np.int64)
-    s = t["l2_w"].astype(np.int64) @ act  # [16]
-    x = ((s.astype(np.float32) / np.float32(QA * QA)) + t["l2_b"].astype(np.float32)) / np.float32(qb)
-    y = t["l3_w"] @ _screlu(x).astype(np.float32) + t["l3_b"]
-    z = t["l4_w"] @ _screlu(y).astype(np.float32) + t["l4_b"]
-    z = z + t["pst"][b_idx].astype(np.int32).sum(axis=0).astype(np.float32) / np.float32(Q_PST)
+    s = t["l2_w"][v_bucket].astype(np.int64) @ act  # [16]
+    x = ((s.astype(np.float32) / np.float32(QA * QA)) + t["l2_b"][v_bucket].astype(np.float32)) / np.float32(qb)
+    y = t["l3_w"][v_bucket] @ _screlu(x).astype(np.float32) + t["l3_b"][v_bucket]
+    z = t["l4_w"][v_bucket] @ _screlu(y).astype(np.float32) + t["l4_b"][v_bucket]
+    z = z + t["pst"][b_slot_idx].astype(np.int32).sum(axis=0).astype(np.float32) / np.float32(Q_PST)
     e = np.exp(z - z.max())
     return (e / e.sum()).astype(np.float32), s
-
-
-def value_forward_float(t_l2_input_fn):  # placeholder for symmetry; float path lives in model.py
-    raise NotImplementedError
 
 
 def policy_forward_q(t, p_idx, buckets):
@@ -93,16 +94,19 @@ def policy_forward_q(t, p_idx, buckets):
 
 
 def calibrate_qb(model, feature_sets, max_qb=1024, headroom=8):
-    """Largest power-of-two QB <= max_qb such that |L2 sum| * headroom < 2^31 on
-    the calibration positions (docs/DESIGN.md §3.4)."""
-    t = quantize_value(model, 1)  # l2 weights not needed at unit scale; recompute below
-    w2 = model.l2.weight.detach().cpu().numpy().astype(np.float64)
+    """Largest power-of-two QB <= max_qb such that |L2 sum| * headroom < 2^31 across
+    all phase stacks on the calibration positions (docs/DESIGN.md §3.4)."""
+    t = quantize_value(model, 1)
+    l2_w, _ = model.folded_l2()
+    w2 = l2_w.cpu().numpy().astype(np.float64)  # [S, L2, 3*l1/2]
     worst = 0.0
-    for a_us, a_them, b_idx in feature_sets:
+    for item in feature_sets:
+        a_us, a_them, b_idx = item[0], item[1], item[2]
         act = np.concatenate([_pairwise(_acc(t["a_w"], t["a_b"], a_us), 0),
                               _pairwise(_acc(t["a_w"], t["a_b"], a_them), 0),
                               _pairwise(_acc(t["b_w"], t["b_b"], b_idx), 0)]).astype(np.float64)
-        worst = max(worst, np.abs(w2 @ act).max())
+        for s in range(w2.shape[0]):
+            worst = max(worst, np.abs(w2[s] @ act).max())
     qb = max_qb
     while qb > 1 and worst * qb * headroom >= 2.0 ** 31:
         qb //= 2

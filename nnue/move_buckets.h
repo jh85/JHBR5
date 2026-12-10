@@ -20,8 +20,35 @@ using lczero::ShogiBoard;
 
 void InitMoveBuckets();
 
+// Precomputed per-position context for fast move-bucket lookup across all
+// legal moves of a position.
+struct MoveBucketContext {
+  Color stm = BLACK;
+  bool mirror = false;
+  Square enemy_king = lczero::Square::FromIdx(81);
+  Square own_king = lczero::Square::FromIdx(81);
+  lczero::Bitboard occ = lczero::Bitboard::Zero();
+  lczero::Bitboard enemy_king_ring = lczero::Bitboard::Zero();
+  lczero::Bitboard own_king_ring = lczero::Bitboard::Zero();
+  lczero::Bitboard dc_blockers = lczero::Bitboard::Zero();
+  // Squares from which a piece of type `pt.idx` directly checks `enemy_king`
+  // under current `occ` (exact for drops and for board moves whose `from` is
+  // not between `to` and `enemy_king`).
+  lczero::Bitboard check_sq[15]{};
+  // Empty-board sliding check rays from `enemy_king` (for fast x-ray check when
+  // a slider moves off `from` along a ray to `enemy_king`).
+  lczero::Bitboard slider_check_empty[15]{};
+};
+
+MoveBucketContext MakeMoveBucketContext(const ShogiBoard& board);
+
+bool MoveGivesCheck(const ShogiBoard& board, const MoveBucketContext& ctx, Move m);
+bool MoveGivesCheck(const ShogiBoard& board, Move m);
+
+int MoveBucket(const ShogiBoard& board, const MoveBucketContext& ctx, Move m);
 int MoveBucket(const ShogiBoard& board, Move m);
 bool MoveSeeGood(const ShogiBoard& board, Move m);
+int MoveBucketSee(const ShogiBoard& board, const MoveBucketContext& ctx, Move m);
 int MoveBucketSee(const ShogiBoard& board, Move m);
 
 // Raw offset tables for hashing (see features.cc Init()).

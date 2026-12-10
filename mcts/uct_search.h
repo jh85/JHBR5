@@ -39,12 +39,20 @@ using InfoCallback = std::function<void(const SearchInfo&)>;
 using SearchStartedCallback = std::function<void()>;
 
 struct SearchConfig {
-  float c_init = 1.25f;
-  float c_base = 19652.0f;
-  float c_fpu_reduction = 0.27f;
-  float c_init_root = 1.25f;
-  float c_base_root = 19652.0f;
+  // Stage 3 SPSA + equal-time SPRT-validated defaults (+83.8 Elo vs legacy defaults).
+  float c_init = 1.171f;
+  float c_base = 16903.0f;
+  float c_fpu_reduction = 0.300f;
+  float c_init_root = 1.273f;
+  float c_base_root = 13229.0f;
   float c_fpu_reduction_root = 0.0f;
+  // Modern Monty/KataGo dynamic exploration & FPU parameters.
+  float gini_scale = 0.466f;
+  float gini_base = 0.595f;
+  float gini_scale_root = 0.0f;
+  float gini_base_root = 1.0f;
+  float fpu_policy_scale = 0.022f;
+  float fpu_policy_scale_root = 0.0f;
   float draw_value_black = 0.5f;
   float draw_value_white = 0.5f;
   float resign_threshold = 0.01f;
@@ -53,7 +61,7 @@ struct SearchConfig {
   jhbr2::TimeBudget time_budget;
   int threads = 1;
   int max_moves_to_draw = 100000;
-  int leaf_mate_depth = 5;
+  int leaf_mate_depth = 1;
 
   // Before returning a move, reject root candidates that let the opponent
   // force mate within this many plies.
@@ -72,7 +80,7 @@ struct SearchConfig {
   float pst_win_threshold = 0.5655f;
   float pst_win_max = 1.6260f;
   float pst_base = 0.0960f;
-  float draw_scale = 0.0f;
+  float draw_scale = 0.325f;
   float draw_quadratic = 0.0f;
 
   // Root Dirichlet noise for self-play (datagen); off when epsilon == 0.
@@ -107,6 +115,13 @@ struct SearchResult {
 
 class UCTSearcher;
 
+struct OffPvSample {
+  std::vector<lczero::Move> path;
+  lczero::Move best_move;
+  float q = 0.5f;
+  std::vector<std::pair<lczero::Move, int>> visits;
+};
+
 class Search {
  public:
   using Clock = std::chrono::steady_clock;
@@ -118,6 +133,10 @@ class Search {
                    const std::vector<lczero::Move>& moves,
                    Clock::time_point move_start = Clock::now(),
                    SearchStartedCallback on_search_started = nullptr);
+  // Sample an off-PV internal node (depth 1..max_depth, visits >= min_visits)
+  // from the most recent search tree for Stockfish PR #7317 / DAgger hardening.
+  bool SampleOffPvNode(int min_visits, int max_depth, std::mt19937_64* rng,
+                       OffPvSample* out) const;
   // Called from the acknowledged isready phase. Clears game-specific tree
   // state, the evaluation cache and the history table.
   void PrepareForNewGame();

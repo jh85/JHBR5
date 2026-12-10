@@ -3,27 +3,32 @@
 Real-valued semantics that the engine's integer pipeline reproduces
 (nnue/value_net.cc, nnue/policy_net.cc):
 
-  value:  acc_g = W_g[active] summed + b_g            (three groups, A shared by two frames)
+  value:  acc_g = W_g[active] summed + b_g            (three groups, A mirrored & shared)
           act_g = clamp(acc_g[:h],0,1) * clamp(acc_g[h:],0,1)
-          x = L2(cat(act_us, act_them, act_b)); y = L3(screlu(x)); z = L4(screlu(y)) + pst[active_b]
+          s = ValueBucket(board) in [0, VALUE_STACKS)
+          x = L2[s](cat(act_us, act_them, act_b)); y = L3[s](screlu(x))
+          z = L4[s](screlu(y)) + pst[active_b_slots]
           softmax(z) -> (W, D, L)
-  policy: hl = pairwise(W_p[active] + b_p);  logit(m) = out_w[bucket(m)] . hl + out_b[bucket(m)]
+  policy: hl = pairwise(W_p[active] + b_p)
+          logit(m) = out_w[bucket(m)] . hl + out_b[bucket(m)]
 
-Every feature index and move bucket comes from the engine through the `jhbr5`
-module; this file contains no mapping arithmetic.
+Every feature index, phase bucket, and move bucket comes from the engine
+through the `jhbr5` module; this file contains no mapping arithmetic.
 """
 import math
 
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.utils.checkpoint
+import torch.nn.functional as F
 
 import jhbr5
+from triton_policy import sparse_policy_readout
 
 QA_CLIP = 127.0 / 128.0        # i8 weights at scale 128
 BIAS_CLIP = 64.0               # i16 biases at scale 128 (headroom)
 L2_CLIP = 32767.0 / 1024.0     # i16 weights at the largest calibrated QB
+PST_CLIP = 8.0                 # clamped PST skip weight (Q_PST=256)
 POLICY_OUT_BIAS_CLIP = 32767.0 / 128.0
 
 
@@ -55,23 +60,35 @@ class ValueNet(nn.Module):
         super().__init__()
         self.l1 = l1
         self.factorise = factorise
+        self.num_stacks = jhbr5.VALUE_STACKS
         self.a = SparseGroup(jhbr5.GROUP_A_INPUTS, l1, 38, sparse)
-        self.b = SparseGroup(jhbr5.GROUP_B_INPUTS, l1, 100, sparse)
-        # Factoriser: a slot-only table added to every king square of group A,
-        # folded into `a` at export (docs/DESIGN.md §9.3).
+        self.b = SparseGroup(jhbr5.GROUP_B_INPUTS, l1, 130, sparse)
+        # Factorisers for Group A (folded into `a` at export).
         self.p = nn.EmbeddingBag(jhbr5.NUM_SLOTS, l1, mode="sum", include_last_offset=True, sparse=sparse) if factorise else None
-        # King-relative factoriser (piece type/owner x offset from the king);
-        # the last row is a zero padding row for hand slots.
         self.kp = nn.EmbeddingBag(jhbr5.KPREL_INPUTS, l1, mode="sum", include_last_offset=True, sparse=sparse,
                                   padding_idx=jhbr5.KPREL_INPUTS - 1) if factorise else None
         if self.p is not None:
             nn.init.zeros_(self.p.weight)
             nn.init.zeros_(self.kp.weight)
-        self.pst = nn.EmbeddingBag(jhbr5.GROUP_B_INPUTS, 3, mode="sum", include_last_offset=True, sparse=sparse)
+        # Restricted & clamped PST skip: covers only board+hand slots [0, NUM_SLOTS).
+        self.pst = nn.EmbeddingBag(jhbr5.NUM_SLOTS, 3, mode="sum", include_last_offset=True, sparse=sparse)
         nn.init.zeros_(self.pst.weight)
-        self.l2 = nn.Linear(3 * l1 // 2, jhbr5.VALUE_L2)
-        self.l3 = nn.Linear(jhbr5.VALUE_L2, jhbr5.VALUE_L3)
-        self.l4 = nn.Linear(jhbr5.VALUE_L3, 3)
+
+        # Phase-conditioned output stacks (S = VALUE_STACKS), trained as shared + stack_delta
+        # and folded into [S, ...] tensors at export.
+        S = self.num_stacks
+        half3 = 3 * l1 // 2
+        self.l2_shared = nn.Linear(half3, jhbr5.VALUE_L2)
+        self.l2_delta_w = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L2, half3))
+        self.l2_delta_b = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L2))
+
+        self.l3_shared = nn.Linear(jhbr5.VALUE_L2, jhbr5.VALUE_L3)
+        self.l3_delta_w = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L3, jhbr5.VALUE_L2))
+        self.l3_delta_b = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L3))
+
+        self.l4_shared = nn.Linear(jhbr5.VALUE_L3, 3)
+        self.l4_delta_w = nn.Parameter(torch.zeros(S, 3, jhbr5.VALUE_L3))
+        self.l4_delta_b = nn.Parameter(torch.zeros(S, 3))
 
     def group_a(self, idx, off, kp_idx=None):
         acc = self.a(idx, off)
@@ -87,10 +104,26 @@ class ValueNet(nn.Module):
         acc_them = self.group_a(batch["a_them_idx"], batch["a_them_off"], batch.get("a_them_kp"))
         acc_b = self.b(batch["b_idx"], batch["b_off"])
         h = torch.cat([pairwise(acc_us), pairwise(acc_them), pairwise(acc_b)], dim=1)
-        x = self.l2(h)
-        y = self.l3(screlu(x))
-        z = self.l4(screlu(y)) + self.pst(batch["b_idx"], batch["b_off"])
-        return z  # logits in order W, D, L
+
+        B = h.shape[0]
+        S = self.num_stacks
+        v_bucket = batch["v_bucket"]
+        ar = torch.arange(B, device=h.device)
+
+        w2 = (self.l2_shared.weight.unsqueeze(0) + self.l2_delta_w).reshape(S * jhbr5.VALUE_L2, h.shape[1])
+        b2 = (self.l2_shared.bias.unsqueeze(0) + self.l2_delta_b).reshape(S * jhbr5.VALUE_L2)
+        x = F.linear(h, w2, b2).view(B, S, jhbr5.VALUE_L2)[ar, v_bucket]
+
+        w3 = (self.l3_shared.weight.unsqueeze(0) + self.l3_delta_w).reshape(S * jhbr5.VALUE_L3, jhbr5.VALUE_L2)
+        b3 = (self.l3_shared.bias.unsqueeze(0) + self.l3_delta_b).reshape(S * jhbr5.VALUE_L3)
+        y = F.linear(screlu(x), w3, b3).view(B, S, jhbr5.VALUE_L3)[ar, v_bucket]
+
+        w4 = (self.l4_shared.weight.unsqueeze(0) + self.l4_delta_w).reshape(S * 3, jhbr5.VALUE_L3)
+        b4 = (self.l4_shared.bias.unsqueeze(0) + self.l4_delta_b).reshape(S * 3)
+        z = F.linear(screlu(y), w4, b4).view(B, S, 3)[ar, v_bucket]
+
+        z = z + self.pst(batch["b_slot_idx"], batch["b_slot_off"])
+        return z.float()  # logits in order W, D, L
 
     @torch.no_grad()
     def clip_weights(self):
@@ -101,83 +134,124 @@ class ValueNet(nn.Module):
             self.kp.weight.clamp_(-QA_CLIP / 2, QA_CLIP / 2)
         self.a.bias.clamp_(-BIAS_CLIP, BIAS_CLIP)
         self.b.bias.clamp_(-BIAS_CLIP, BIAS_CLIP)
-        self.l2.weight.clamp_(-L2_CLIP, L2_CLIP)
-        self.l2.bias.clamp_(-L2_CLIP, L2_CLIP)
+        self.pst.weight.clamp_(-PST_CLIP, PST_CLIP)
+        self.l2_shared.weight.clamp_(-L2_CLIP, L2_CLIP)
+        self.l2_shared.bias.clamp_(-L2_CLIP, L2_CLIP)
+        self.l2_delta_w.clamp_(-L2_CLIP / 2, L2_CLIP / 2)
+        self.l2_delta_b.clamp_(-L2_CLIP / 2, L2_CLIP / 2)
 
     @torch.no_grad()
     def folded_a_weight(self):
-        """Group A table with the factoriser folded in: [GROUP_A_INPUTS, l1]."""
+        """Group A table with the factorisers folded in: [GROUP_A_INPUTS, l1]."""
         w = self.a.emb.weight.detach().clone()
         if self.p is not None:
-            w = (w.view(81, jhbr5.NUM_SLOTS, self.l1) + self.p.weight.detach()[None]).reshape(-1, self.l1)
+            w = (w.view(jhbr5.KING_BUCKETS, jhbr5.NUM_SLOTS, self.l1) + self.p.weight.detach()[None]).reshape(-1, self.l1)
             kp_idx = torch.from_numpy(jhbr5.kprel_index(np.arange(jhbr5.GROUP_A_INPUTS, dtype=np.int64)))
             kp = self.kp.weight.detach()
-            for start in range(0, w.shape[0], 16384):  # chunked gather to bound memory
+            for start in range(0, w.shape[0], 16384):
                 sl = slice(start, min(start + 16384, w.shape[0]))
                 w[sl] += kp[kp_idx[sl].to(kp.device)].to(w.device)
         return w.clamp(-QA_CLIP, QA_CLIP)
 
+    @torch.no_grad()
+    def folded_l2(self):
+        w = (self.l2_shared.weight.detach().unsqueeze(0) + self.l2_delta_w.detach()).clamp(-L2_CLIP, L2_CLIP)
+        b = (self.l2_shared.bias.detach().unsqueeze(0) + self.l2_delta_b.detach()).clamp(-L2_CLIP, L2_CLIP)
+        return w, b
+
+    @torch.no_grad()
+    def folded_l3(self):
+        w = self.l3_shared.weight.detach().unsqueeze(0) + self.l3_delta_w.detach()
+        b = self.l3_shared.bias.detach().unsqueeze(0) + self.l3_delta_b.detach()
+        return w, b
+
+    @torch.no_grad()
+    def folded_l4(self):
+        w = self.l4_shared.weight.detach().unsqueeze(0) + self.l4_delta_w.detach()
+        b = self.l4_shared.bias.detach().unsqueeze(0) + self.l4_delta_b.detach()
+        return w, b
+
 
 class PolicyNet(nn.Module):
-    def __init__(self, l1=4096, see=True, sparse=False):
+    def __init__(self, l1=4096, see=True, factorise=True, sparse=False):
         super().__init__()
         self.l1 = l1
         self.see = see
+        self.factorise = factorise
         self.rows = jhbr5.NUM_BUCKETS_SEE if see else jhbr5.NUM_BUCKETS
-        self.hidden = SparseGroup(jhbr5.POLICY_INPUTS, l1, 55, sparse)
+        self.hidden = SparseGroup(jhbr5.POLICY_INPUTS, l1, 85, sparse)
         self.out_w = nn.Embedding(self.rows, l1 // 2, sparse=sparse)
         self.out_b = nn.Embedding(self.rows, 1, sparse=sparse)
-        nn.init.uniform_(self.out_w.weight, -1.0 / math.sqrt(l1 // 2), 1.0 / math.sqrt(l1 // 2))
-        nn.init.zeros_(self.out_b.weight)
+        if factorise:
+            self.base_out_w = nn.Embedding(jhbr5.BASE_BUCKETS, l1 // 2, sparse=sparse)
+            self.base_out_b = nn.Embedding(jhbr5.BASE_BUCKETS, 1, sparse=sparse)
+            nn.init.uniform_(self.base_out_w.weight, -1.0 / math.sqrt(l1 // 2), 1.0 / math.sqrt(l1 // 2))
+            nn.init.zeros_(self.base_out_b.weight)
+            nn.init.zeros_(self.out_w.weight)
+            nn.init.zeros_(self.out_b.weight)
+            base_map = torch.from_numpy(jhbr5.base_bucket_of(np.arange(self.rows, dtype=np.int64)))
+            self.register_buffer("base_map", base_map, persistent=False)
+        else:
+            self.base_out_w = None
+            self.base_out_b = None
+            nn.init.uniform_(self.out_w.weight, -1.0 / math.sqrt(l1 // 2), 1.0 / math.sqrt(l1 // 2))
+            nn.init.zeros_(self.out_b.weight)
 
-    # Moves per checkpointed chunk of the readout. The gathered rows
-    # (chunk x l1/2 floats) are recomputed in backward, so peak memory is
-    # bounded by the chunk instead of batch x legal moves.
     readout_chunk = 32768
 
-    def _readout(self, buckets, hl, seg):
-        return (self.out_w(buckets) * hl[seg]).sum(dim=1) + self.out_b(buckets).squeeze(1)
+    def effective_out(self):
+        if self.base_out_w is not None:
+            w = self.out_w.weight + self.base_out_w.weight[self.base_map]
+            b = (self.out_b.weight + self.base_out_b.weight[self.base_map]).squeeze(1)
+            return w, b
+        return self.out_w.weight, self.out_b.weight.squeeze(1)
+
+    @torch.no_grad()
+    def folded_out(self):
+        w, b = self.effective_out()
+        return w.detach().clamp(-QA_CLIP, QA_CLIP), b.detach().clamp(-POLICY_OUT_BIAS_CLIP, POLICY_OUT_BIAS_CLIP)
 
     def forward(self, batch):
-        """Returns flat logits over all legal moves of the batch and the segment id per move."""
+        """Returns flat fp32 logits over all legal moves of the batch and segment ids."""
         hl = pairwise(self.hidden(batch["p_idx"], batch["p_off"]))
         seg = batch["mv_seg"]
         buckets = batch["mv_bucket"]
-        total = buckets.shape[0]
-        if total <= self.readout_chunk:
-            return self._readout(buckets, hl, seg), seg
-        # Always chunk (validation included); checkpoint only when gradients
-        # are needed so the gathered rows are recomputed in backward.
-        use_ckpt = self.training and torch.is_grad_enabled()
-        parts = []
-        for start in range(0, total, self.readout_chunk):
-            end = min(start + self.readout_chunk, total)
-            if use_ckpt:
-                parts.append(torch.utils.checkpoint.checkpoint(
-                    self._readout, buckets[start:end], hl, seg[start:end], use_reentrant=False))
-            else:
-                parts.append(self._readout(buckets[start:end], hl, seg[start:end]))
-        return torch.cat(parts), seg
+        w, b = self.effective_out()
+        # Match autocast dtype cleanly if bf16 AMP is active
+        if w.dtype != hl.dtype:
+            w = w.to(hl.dtype)
+            b = b.to(hl.dtype)
+        logits = sparse_policy_readout(hl, w, b, buckets, seg, batch.get("mv_off"),
+                                       chunk_size=self.readout_chunk)
+        return logits.float(), seg
 
     @torch.no_grad()
     def clip_weights(self):
         self.hidden.emb.weight.clamp_(-QA_CLIP, QA_CLIP)
         self.hidden.bias.clamp_(-BIAS_CLIP, BIAS_CLIP)
-        self.out_w.weight.clamp_(-QA_CLIP, QA_CLIP)
-        self.out_b.weight.clamp_(-POLICY_OUT_BIAS_CLIP, POLICY_OUT_BIAS_CLIP)
+        if self.base_out_w is not None:
+            self.base_out_w.weight.clamp_(-QA_CLIP, QA_CLIP)
+            self.base_out_b.weight.clamp_(-POLICY_OUT_BIAS_CLIP, POLICY_OUT_BIAS_CLIP)
+            self.out_w.weight.clamp_(-QA_CLIP, QA_CLIP)
+            self.out_b.weight.clamp_(-POLICY_OUT_BIAS_CLIP, POLICY_OUT_BIAS_CLIP)
+        else:
+            self.out_w.weight.clamp_(-QA_CLIP, QA_CLIP)
+            self.out_b.weight.clamp_(-POLICY_OUT_BIAS_CLIP, POLICY_OUT_BIAS_CLIP)
 
 
 def segment_log_softmax(logits, seg, n):
     """log-softmax of `logits` within segments (positions) given segment ids."""
-    seg_max = torch.full((n,), -1e30, device=logits.device, dtype=logits.dtype)
+    logits = logits.float()
+    seg_max = torch.full((n,), -1e30, device=logits.device, dtype=torch.float32)
     seg_max = seg_max.scatter_reduce(0, seg, logits, reduce="amax", include_self=True)
     shifted = logits - seg_max[seg]
-    denom = torch.zeros(n, device=logits.device, dtype=logits.dtype).index_add_(0, seg, shifted.exp())
-    return shifted - torch.log(denom[seg])
+    denom = torch.zeros(n, device=logits.device, dtype=torch.float32).index_add_(0, seg, shifted.exp())
+    return shifted - torch.log(denom.clamp(min=1e-30)[seg])
 
 
 def wdl_from_score(score_cp, scale=340.0, offset=270.0):
     """Score (cp, stm) -> (W, D, L) with the nnue-pytorch/BulletOu win-rate model shape."""
+    score_cp = score_cp.float()
     w = torch.sigmoid((score_cp - offset) / scale)
     l = torch.sigmoid((-score_cp - offset) / scale)
     d = torch.clamp(1.0 - w - l, min=0.0)
@@ -187,18 +261,32 @@ def wdl_from_score(score_cp, scale=340.0, offset=270.0):
 
 def value_target(batch, lam, scale, offset):
     soft = wdl_from_score(batch["score"], scale, offset)
-    r = batch["result"]
+    r = batch["result"].float()
     hard = torch.stack([(r > 0.5).float(), (r.abs() < 0.5).float(), (r < -0.5).float()], dim=1)
+    if "flags" in batch:
+        # Perturbed / off-PV positions (flag bit 32) have no played-out game outcome,
+        # so train them purely on the teacher WDL (lam = 1.0) without draw bias.
+        no_outcome = ((batch["flags"].to(torch.int64) & 32) != 0).unsqueeze(1)
+        eff_lam = torch.where(no_outcome, torch.ones_like(soft[:, :1]),
+                              torch.full_like(soft[:, :1], float(lam)))
+        return eff_lam * soft + (1.0 - eff_lam) * hard
     return lam * soft + (1.0 - lam) * hard
 
 
 def value_loss(logits, target):
-    return -(target * torch.log_softmax(logits, dim=1)).sum(dim=1).mean()
+    return -(target * torch.log_softmax(logits.float(), dim=1)).sum(dim=1).mean()
 
 
-def policy_loss(logits, seg, visits, n):
-    """Cross-entropy against normalised visit counts over the legal moves."""
-    total = torch.zeros(n, device=logits.device, dtype=visits.dtype).index_add_(0, seg, visits)
-    target = visits / total.clamp(min=1e-9)[seg]
+def policy_loss(logits, seg, visits, n, temp=1.0, kl=True):
+    """KL divergence (or cross-entropy) against normalised visit/policy targets."""
+    v = visits.float()
+    if temp != 1.0:
+        pos = v > 0
+        v = torch.where(pos, v.clamp(min=1e-12).pow(1.0 / temp), torch.zeros_like(v))
+    total = torch.zeros(n, device=logits.device, dtype=torch.float32).index_add_(0, seg, v)
+    target = v / total.clamp(min=1e-9)[seg]
     logp = segment_log_softmax(logits, seg, n)
+    if kl:
+        log_t = torch.where(target > 0, torch.log(target.clamp(min=1e-12)), torch.zeros_like(target))
+        return (target * (log_t - logp)).sum() / n
     return -(target * logp).sum() / n

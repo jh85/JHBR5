@@ -16,9 +16,13 @@ using lczero::ShogiTables::RookEffect;
 namespace {
 
 PairTables g_pairs;
+Bitboard g_below_mask[81];
 uint32_t g_feature_set_id = 0;
 uint32_t g_bucket_table_id[2] = {0, 0};
 bool g_initialized = false;
+
+constexpr int kRingDf[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+constexpr int kRingDr[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
 
 uint32_t Fnv1a(uint32_t h, const void* data, size_t bytes) {
   const auto* p = static_cast<const uint8_t*>(data);
@@ -30,6 +34,10 @@ uint32_t Fnv1a(uint32_t h, const void* data, size_t bytes) {
 }
 
 uint32_t FnvInt(uint32_t h, int v) { return Fnv1a(h, &v, sizeof(v)); }
+
+inline PieceType HandKindType(int h) {
+  return PieceType::FromIdx(static_cast<uint8_t>(h + 1));
+}
 
 // Empty-board reach of a BLACK piece of type `tid` on `sq`.
 Bitboard EmptyBoardReach(int tid, Square sq) {
@@ -57,6 +65,14 @@ Bitboard EmptyBoardReach(int tid, Square sq) {
 }
 
 void InitPairs() {
+  for (int idx = 0; idx < 81; ++idx) {
+    if (idx < lczero::kBBSplit) {
+      g_below_mask[idx] = Bitboard::FromRaw((UINT64_C(1) << idx) - 1, 0);
+    } else {
+      g_below_mask[idx] = Bitboard::FromRaw(
+          lczero::kBBMask0, (UINT64_C(1) << (idx - lczero::kBBSplit)) - 1);
+    }
+  }
   int running = 0;
   for (int tid = 0; tid < kTypeIds; ++tid) {
     for (int s = 0; s < 81; ++s) {
@@ -73,6 +89,24 @@ void InitPairs() {
   }
 }
 
+inline int RingSquareState(const ShogiBoard& board, Color kc, Square rsq,
+                           const Bitboard& att_enemy, const Bitboard& att_def) {
+  const Piece pc = board.piece_on(rsq);
+  if (!pc.IsNone()) {
+    if (pc.GetColor() == kc) return att_enemy.Test(rsq) ? 2 : 1;
+    return 3;
+  }
+  return 4 + (att_enemy.Test(rsq) ? 2 : 0) + (att_def.Test(rsq) ? 1 : 0);
+}
+
+inline int BestCheckDropState(const Bitboard& chk_sq, const Bitboard& att_enemy,
+                              const Bitboard& att_def) {
+  if ((chk_sq & att_enemy & ~att_def).Any()) return 3;
+  if ((chk_sq & att_enemy & att_def).Any()) return 2;
+  if ((chk_sq & ~att_enemy & ~att_def).Any()) return 1;
+  return 0;
+}
+
 }  // namespace
 
 void Init() {
@@ -81,10 +115,13 @@ void Init() {
   InitMoveBuckets();
 
   uint32_t h = 2166136261u;
-  h = Fnv1a(h, "JHBR5-FS1", 9);
+  h = Fnv1a(h, "JHBR5-FS2", 9);
+  h = FnvInt(h, kKingBuckets);
+  h = FnvInt(h, kValueStacks);
   h = FnvInt(h, kNumSlots);
   h = FnvInt(h, kGroupAInputs);
   h = FnvInt(h, kGroupBInputs);
+  h = FnvInt(h, kKingZoneInputs);
   h = FnvInt(h, kPolicyInputs);
   h = FnvInt(h, kThreatClasses);
   h = Fnv1a(h, g_pairs.off, sizeof(g_pairs.off));
@@ -92,7 +129,8 @@ void Init() {
 
   for (int see = 0; see < 2; ++see) {
     uint32_t b = 2166136261u;
-    b = Fnv1a(b, "JHBR5-MB1", 9);
+    b = Fnv1a(b, "JHBR5-MB2", 9);
+    b = FnvInt(b, kBaseBuckets);
     b = FnvInt(b, kNumBuckets);
     b = FnvInt(b, see);
     b = FnvInt(b, kSeeThreshold);
@@ -115,17 +153,14 @@ uint32_t BucketTableId(bool see_doubling) {
 const PairTables& Pairs() { return g_pairs; }
 
 Bitboard BelowMask(int idx) {
-  if (idx < lczero::kBBSplit) {
-    return Bitboard::FromRaw((UINT64_C(1) << idx) - 1, 0);
-  }
-  return Bitboard::FromRaw(lczero::kBBMask0,
-                           (UINT64_C(1) << (idx - lczero::kBBSplit)) - 1);
+  assert(idx >= 0 && idx < 81);
+  return g_below_mask[idx];
 }
 
 int PairIndex(int tid, int own_from, int own_to) {
   const Bitboard& dest = g_pairs.dest[tid][own_from];
   assert(dest.Test(Square::FromIdx(static_cast<uint8_t>(own_to))));
-  return g_pairs.off[tid][own_from] + (dest & BelowMask(own_to)).PopCount();
+  return g_pairs.off[tid][own_from] + (dest & g_below_mask[own_to]).PopCount();
 }
 
 int KingFrameSq(const ShogiBoard& board, Color p) {
@@ -135,25 +170,42 @@ int KingFrameSq(const ShogiBoard& board, Color p) {
   return k.IsValid() ? FrameSq(p, k) : 0;
 }
 
-namespace {
-
-inline PieceType HandKindType(int h) {
-  return PieceType::FromIdx(static_cast<uint8_t>(h + 1));
+int ValueBucket(const ShogiBoard& board) {
+  int hand_cnt = 0;
+  for (Color c : {BLACK, WHITE}) {
+    const lczero::Hand hand = board.hand(c);
+    for (int h = 0; h < kHandKinds; ++h) {
+      hand_cnt += hand.Count(HandKindType(h));
+    }
+  }
+  const int promo_cnt =
+      (board.pieces(lczero::kProPawn) | board.pieces(lczero::kProLance) |
+       board.pieces(lczero::kProKnight) | board.pieces(lczero::kProSilver) |
+       board.pieces(lczero::kHorse) | board.pieces(lczero::kDragon))
+          .PopCount();
+  const int raw = hand_cnt + 2 * promo_cnt;
+  if (raw == 0) return 0;
+  if (raw <= 2) return 1;
+  if (raw <= 4) return 2;
+  if (raw <= 7) return 3;
+  if (raw <= 10) return 4;
+  if (raw <= 14) return 5;
+  if (raw <= 19) return 6;
+  return 7;
 }
-
-}  // namespace
 
 void GroupAFeatures(const ShogiBoard& board, Color p,
                     FeatureList<kMaxActiveA>* out) {
   out->Clear();
-  const int base = KingFrameSq(board, p) * kNumSlots;
+  bool mirror = false;
+  const int base = KingBucket(board, p, &mirror) * kNumSlots;
   for (Color c : {BLACK, WHITE}) {
     const int owner = c != p;
     for (int tid = 1; tid < kTypeIds; ++tid) {
       Bitboard bb = board.pieces(c, TypeFromId(tid));
       while (bb.Any()) {
         const Square sq = bb.Pop();
-        out->Push(base + BoardSlot(owner, tid, FrameSq(p, sq)));
+        out->Push(base + BoardSlot(owner, tid, FrameSqM(p, sq, mirror)));
       }
     }
     const lczero::Hand hand = board.hand(c);
@@ -168,7 +220,8 @@ void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
                 FeatureList<128>* adds, FeatureList<128>* subs) {
   adds->Clear();
   subs->Clear();
-  const int base = KingFrameSq(board, p) * kNumSlots;
+  bool mirror = false;
+  const int base = KingBucket(board, p, &mirror) * kNumSlots;
   for (Color c : {BLACK, WHITE}) {
     const int owner = c != p;
     for (int tid = 1; tid < kTypeIds; ++tid) {
@@ -180,11 +233,11 @@ void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
       Bitboard added = diff & cur;
       while (removed.Any()) {
         const Square sq = removed.Pop();
-        subs->Push(base + BoardSlot(owner, tid, FrameSq(p, sq)));
+        subs->Push(base + BoardSlot(owner, tid, FrameSqM(p, sq, mirror)));
       }
       while (added.Any()) {
         const Square sq = added.Pop();
-        adds->Push(base + BoardSlot(owner, tid, FrameSq(p, sq)));
+        adds->Push(base + BoardSlot(owner, tid, FrameSqM(p, sq, mirror)));
       }
       st->pieces[owner][tid] = cur;
     }
@@ -197,17 +250,19 @@ void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
       st->hand[owner][h] = static_cast<uint8_t>(nc);
     }
   }
+  st->mirrored = mirror;
   st->initialized = true;
 }
 
-void GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out) {
+int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out) {
   out->Clear();
   const Color stm = board.side_to_move();
   const Bitboard occ = board.occupied();
 
+  // 1. Absolute board + hand slots (all indices < kNumSlots). Emitted first so
+  //    ValueScratch can evaluate the clamped PST skip over [0, n_slots).
   for (Color c : {BLACK, WHITE}) {
     const int owner = c != stm;
-    // Absolute slots.
     for (int tid = 1; tid < kTypeIds; ++tid) {
       Bitboard bb = board.pieces(c, TypeFromId(tid));
       while (bb.Any()) {
@@ -220,13 +275,24 @@ void GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out) {
       const int cnt = hand.Count(HandKindType(h));
       for (int k = 1; k <= cnt; ++k) out->Push(HandSlot(owner, h, k));
     }
-    // Threat pairs (attacks on occupied squares, own pieces included).
+  }
+  const int n_slots = out->n;
+
+  // 2. Threat pairs (attacks on occupied squares, own pieces included), while
+  //    accumulating full attack bitboards for both colors at zero extra cost.
+  Bitboard attacked_by[2] = {Bitboard::Zero(), Bitboard::Zero()};
+  for (Color c : {BLACK, WHITE}) {
+    const int owner = c != stm;
+    Bitboard att_union = Bitboard::Zero();
     for (int tid = 0; tid < kTypeIds; ++tid) {
       const PieceType pt = TypeFromId(tid);
       Bitboard bb = board.pieces(c, pt);
       while (bb.Any()) {
         const Square from = bb.Pop();
-        Bitboard att = board.PieceAttacks(pt, c, from, occ) & occ;
+        const Bitboard full_att = board.PieceAttacks(pt, c, from, occ);
+        att_union |= full_att;
+        Bitboard att = full_att & occ;
+        if (att.Empty()) continue;
         const int own_from = OwnSq(c, from);
         while (att.Any()) {
           const Square to = att.Pop();
@@ -239,8 +305,77 @@ void GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out) {
         }
       }
     }
+    attacked_by[c] = att_union;
   }
+
+  // 3. Shogi king-zone & drop-threat features (offset kKingZoneOff).
+  const Bitboard empty_bb = ~occ;
+  for (int ko = 0; ko < 2; ++ko) {
+    const Color kc = ko == 0 ? stm : ~stm;
+    const Color atk = ~kc;
+    const Square ksq = board.king_square(kc);
+    if (!ksq.IsValid()) continue;
+
+    const Bitboard& att_enemy = attacked_by[atk];
+    const Bitboard& att_def = attacked_by[kc];
+    const Bitboard def_pieces = board.pieces(kc);
+    const lczero::Hand atk_hand = board.hand(atk);
+
+    uint8_t has_hand[kHandKinds];
+    bool any_hand = false;
+    for (int h = 0; h < kHandKinds; ++h) {
+      has_hand[h] = atk_hand.Count(HandKindType(h)) > 0 ? 1 : 0;
+      any_hand |= (has_hand[h] != 0);
+    }
+
+    const int own_k = OwnSq(kc, ksq);
+    const int kf = own_k / 9;
+    const int kr = own_k % 9;
+    int escape_cnt = 0;
+
+    for (int d = 0; d < 8; ++d) {
+      const int nf = kf + kRingDf[d];
+      const int nr = kr + kRingDr[d];
+      int state = 0;
+      if (nf >= 0 && nf < 9 && nr >= 0 && nr < 9) {
+        const int fsq = nf * 9 + nr;
+        const Square rsq = Square::FromIdx(
+            static_cast<uint8_t>(kc == BLACK ? fsq : 80 - fsq));
+        state = RingSquareState(board, kc, rsq, att_enemy, att_def);
+        if (!def_pieces.Test(rsq) && !att_enemy.Test(rsq)) ++escape_cnt;
+        if (any_hand && state >= 6) {
+          // Empty ring square attacked by enemy (state 6 = undefended, 7 = defended).
+          const int undef = (state == 6) ? 1 : 0;
+          for (int h = 0; h < kHandKinds; ++h) {
+            if (has_hand[h]) {
+              out->Push(kKingZoneOff + 150 + (((ko * kHandKinds + h) * 8 + d) * 2 + undef));
+            }
+          }
+        }
+      }
+      out->Push(kKingZoneOff + (ko * 8 + d) * kKingRingStates + state);
+    }
+    out->Push(kKingZoneOff + 128 + ko * 9 + escape_cnt);
+
+    const Bitboard checkers = board.AttackersTo(ksq, occ, atk);
+    if (checkers.Any()) {
+      out->Push(kKingZoneOff + 146 + ko * 2 + (checkers.MoreThanOne() ? 1 : 0));
+    }
+
+    if (any_hand) {
+      for (int h = 0; h < kHandKinds; ++h) {
+        if (!has_hand[h]) continue;
+        const Bitboard chk_sq = board.PieceAttacks(HandKindType(h), kc, ksq, occ) & empty_bb;
+        if (chk_sq.Any()) {
+          const int best = BestCheckDropState(chk_sq, att_enemy, att_def);
+          out->Push(kKingZoneOff + 374 + (ko * kHandKinds + h) * 4 + best);
+        }
+      }
+    }
+  }
+
   assert(out->n <= kMaxActiveB);
+  return n_slots;
 }
 
 Bitboard AttackedSquares(const ShogiBoard& board, Color c) {
@@ -261,27 +396,137 @@ void PolicyFeatures(const ShogiBoard& board,
                     FeatureList<kMaxActivePolicy>* out) {
   out->Clear();
   const Color stm = board.side_to_move();
+  const bool mirror = PolicyMirror(board);
+  const Bitboard occ = board.occupied();
+  const Bitboard empty_bb = ~occ;
   const Bitboard attacked = AttackedSquares(board, ~stm);
   const Bitboard defended = AttackedSquares(board, stm);
+
+  const Square own_ksq = board.king_square(stm);
+  const Square opp_ksq = board.king_square(~stm);
+  const int own_km = own_ksq.IsValid() ? FrameSqM(stm, own_ksq, mirror) : -1;
+  const int opp_km = opp_ksq.IsValid() ? FrameSqM(stm, opp_ksq, mirror) : -1;
+  const int own_kf = own_km >= 0 ? own_km / 9 : -10;
+  const int own_kr = own_km >= 0 ? own_km % 9 : -10;
+  const int opp_kf = opp_km >= 0 ? opp_km / 9 : -10;
+  const int opp_kr = opp_km >= 0 ? opp_km % 9 : -10;
+
+  // 1. Mirrored board piece-square x attack/defense + 5x5 local king contexts.
   for (Color c : {BLACK, WHITE}) {
     const int owner = c != stm;
     for (int tid = 0; tid < kTypeIds; ++tid) {
       Bitboard bb = board.pieces(c, TypeFromId(tid));
       while (bb.Any()) {
         const Square sq = bb.Pop();
+        const int msq = FrameSqM(stm, sq, mirror);
         const int flags = (attacked.Test(sq) ? 1 : 0) + (defended.Test(sq) ? 2 : 0);
-        out->Push((owner * kTypeIds + tid) * 81 + FrameSq(stm, sq) +
-                  kBoardSlots * flags);
+        out->Push((owner * kTypeIds + tid) * 81 + msq + kBoardSlots * flags);
+
+        const int sf = msq / 9;
+        const int sr = msq % 9;
+        if (own_km >= 0 && sq != own_ksq) {
+          const int df = sf - own_kf;
+          const int dr = sr - own_kr;
+          if (df >= -2 && df <= 2 && dr >= -2 && dr <= 2) {
+            out->Push(kPolicyOwnKingLocalOff +
+                      (owner * kTypeIds + tid) * 25 + (df + 2) * 5 + (dr + 2));
+          }
+        }
+        if (opp_km >= 0 && sq != opp_ksq) {
+          const int df = sf - opp_kf;
+          const int dr = sr - opp_kr;
+          if (df >= -2 && df <= 2 && dr >= -2 && dr <= 2) {
+            out->Push(kPolicyOppKingLocalOff +
+                      (owner * kTypeIds + tid) * 25 + (df + 2) * 5 + (dr + 2));
+          }
+        }
       }
     }
     const lczero::Hand hand = board.hand(c);
     for (int h = 0; h < kHandKinds; ++h) {
       const int cnt = hand.Count(HandKindType(h));
       for (int k = 1; k <= cnt; ++k) {
-        out->Push(kPolicyBoardInputs + HandSlot(owner, h, k));
+        out->Push(kPolicyHandOff + HandSlot(owner, h, k));
       }
     }
   }
+
+  // 2. Own check count + checker type x adjacent/slider.
+  if (own_ksq.IsValid()) {
+    Bitboard checkers = board.AttackersTo(own_ksq, occ, ~stm);
+    const int chk_cnt = checkers.Empty() ? 0 : (checkers.MoreThanOne() ? 2 : 1);
+    out->Push(kPolicyCheckOff + chk_cnt);
+    uint32_t seen_chk = 0;
+    const Bitboard own_ring = lczero::ShogiTables::KingEffectBB[own_ksq.as_idx()];
+    while (checkers.Any()) {
+      const Square csq = checkers.Pop();
+      const int ctid = TypeId(board.piece_on(csq).GetType());
+      const int is_far = own_ring.Test(csq) ? 0 : 1;
+      const int code = ctid * 2 + is_far;
+      if (!(seen_chk & (1u << code))) {
+        seen_chk |= (1u << code);
+        out->Push(kPolicyCheckOff + 3 + code);
+      }
+    }
+  } else {
+    out->Push(kPolicyCheckOff + 0);
+  }
+
+  // 3. Both king-ring statuses + checking-drop availability + our hand x
+  //    attacked empty enemy-king-ring drop squares (all in mirrored stm frame).
+  for (int ko = 0; ko < 2; ++ko) {
+    const Color kc = ko == 0 ? stm : ~stm;
+    const Color atk = ~kc;
+    const Square ksq = (ko == 0) ? own_ksq : opp_ksq;
+    if (!ksq.IsValid()) continue;
+
+    const Bitboard& att_enemy = (ko == 0) ? attacked : defended;
+    const Bitboard& att_def = (ko == 0) ? defended : attacked;
+    const lczero::Hand atk_hand = board.hand(atk);
+    uint8_t has_hand[kHandKinds];
+    bool any_hand = false;
+    for (int h = 0; h < kHandKinds; ++h) {
+      has_hand[h] = atk_hand.Count(HandKindType(h)) > 0 ? 1 : 0;
+      any_hand |= (has_hand[h] != 0);
+    }
+
+    const int mksq = (ko == 0) ? own_km : opp_km;
+    const int kf = mksq / 9;
+    const int kr = mksq % 9;
+    const int dr_sign = (ko == 0) ? 1 : -1;
+
+    for (int d = 0; d < 8; ++d) {
+      const int nf = kf + kRingDf[d];
+      const int nr = kr + kRingDr[d] * dr_sign;
+      int state = 0;
+      if (nf >= 0 && nf < 9 && nr >= 0 && nr < 9) {
+        const int mf = nf * 9 + nr;
+        const int fsq = mirror ? MirrorSq(mf) : mf;
+        const Square rsq = Square::FromIdx(
+            static_cast<uint8_t>(stm == BLACK ? fsq : 80 - fsq));
+        state = RingSquareState(board, kc, rsq, att_enemy, att_def);
+        if (ko == 1 && any_hand && state >= 6) {
+          for (int h = 0; h < kHandKinds; ++h) {
+            if (has_hand[h]) out->Push(kPolicyDropRingOff + h * 8 + d);
+          }
+        }
+      }
+      out->Push(kPolicyRingOff + (ko * 8 + d) * kKingRingStates + state);
+    }
+
+    if (any_hand) {
+      for (int h = 0; h < kHandKinds; ++h) {
+        if (!has_hand[h]) continue;
+        const Bitboard chk_sq = board.PieceAttacks(HandKindType(h), kc, ksq, occ) & empty_bb;
+        if (chk_sq.Any()) {
+          const int best = BestCheckDropState(chk_sq, att_enemy, att_def);
+          out->Push(kPolicyCheckDropOff + (ko * kHandKinds + h) * 4 + best);
+        }
+      }
+    }
+  }
+
+  assert(out->n <= kMaxActivePolicy);
 }
 
 }  // namespace jhbr5::nnue

@@ -46,7 +46,15 @@ def parse_args():
     ap.add_argument("--no-see", action="store_true", help="policy: bucket table without SEE doubling")
     ap.add_argument("--policy-target", choices=["dist", "auto"], default="auto",
                     help="policy: 'dist' uses only records with a visit distribution; 'auto' also uses the played move of game records as a one-hot target")
+    ap.add_argument("--policy-temp", type=float, default=1.0,
+                    help="policy: temperature scaling applied to teacher visit distributions")
+    ap.add_argument("--ce-loss", action="store_true",
+                    help="policy: report raw cross-entropy instead of KL divergence")
+    ap.add_argument("--no-amp", action="store_true",
+                    help="disable bfloat16 autocast on CUDA")
     ap.add_argument("--no-factoriser", action="store_true")
+    ap.add_argument("--fresh-opt", action="store_true",
+                    help="when --resume is set, load weights only and reset optimizer/step")
     ap.add_argument("--shuffle-buffer", type=int, default=200000)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -88,17 +96,20 @@ def load_validation(args, see):
 
 
 @torch.no_grad()
-def validate(model, batches, args, device):
+def validate(model, batches, args, device, use_amp):
     model.eval()
     total, n_total = 0.0, 0
+    amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else torch.amp.autocast("cpu", enabled=False)
     for b in batches:
         b = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in b.items()}
         n = b["n"]
-        if args.net == "value":
-            loss = value_loss(model(b), value_target(b, args.wdl_lambda, args.score_scale, args.score_offset))
-        else:
-            logits, seg = model(b)
-            loss = policy_loss(logits, seg, b["mv_visits"], n)
+        with amp_ctx:
+            if args.net == "value":
+                loss = value_loss(model(b), value_target(b, args.wdl_lambda, args.score_scale, args.score_offset))
+            else:
+                logits, seg = model(b)
+                loss = policy_loss(logits, seg, b["mv_visits"], n,
+                                   temp=args.policy_temp, kl=not args.ce_loss)
         total += loss.item() * n
         n_total += n
     model.train()
@@ -110,22 +121,24 @@ def main():
     torch.manual_seed(args.seed)
     os.makedirs(args.out, exist_ok=True)
     device = torch.device(args.device)
+    use_amp = (device.type == "cuda") and (not args.no_amp) and torch.cuda.is_bf16_supported()
     see = not args.no_see
     l1 = args.l1 or (1024 if args.net == "value" else 4096)
 
     if args.net == "value":
         model = ValueNet(l1, factorise=not args.no_factoriser)
     else:
-        model = PolicyNet(l1, see=see)
+        model = PolicyNet(l1, see=see, factorise=not args.no_factoriser)
     model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.999), weight_decay=args.weight_decay)
     step = 0
     if args.resume:
         ck = torch.load(args.resume, map_location=device)
         model.load_state_dict(ck["state_dict"])
-        opt.load_state_dict(ck["optimizer"])
-        step = ck["step"]
-        print(f"resumed from {args.resume} at step {step}")
+        if not args.fresh_opt:
+            opt.load_state_dict(ck["optimizer"])
+            step = ck["step"]
+        print(f"resumed from {args.resume} at step {step} (fresh_opt={args.fresh_opt})")
 
     ds = RecordDataset(args.shards, args.batch_size, args.shuffle_buffer, args.seed,
                        require_dist=(args.net == "policy"), see=see, loop=True,
@@ -133,7 +146,7 @@ def main():
     loader = DataLoader(ds, batch_size=None, num_workers=args.workers, pin_memory=device.type == "cuda",
                         persistent_workers=args.workers > 0)
     print(f"{args.net} net l1={l1} params={sum(p.numel() for p in model.parameters())/1e6:.1f}M "
-          f"device={device} shards={len(ds.paths)} feature_set_id={jhbr5.feature_set_id()}")
+          f"device={device} bf16={use_amp} shards={len(ds.paths)} feature_set_id={jhbr5.feature_set_id()}")
 
     def save(tag):
         ck = {"net": args.net, "l1": l1, "see": see, "factorise": not args.no_factoriser,
@@ -150,6 +163,7 @@ def main():
     positions = 0
     running = 0.0
     it = iter(loader)
+    amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else torch.amp.autocast("cpu", enabled=False)
     while step < args.steps:
         try:
             batch = next(it)
@@ -160,12 +174,14 @@ def main():
         n = batch["n"]
         for g in opt.param_groups:
             g["lr"] = lr_at(step, args)
-        if args.net == "value":
-            logits = model(batch)
-            loss = value_loss(logits, value_target(batch, args.wdl_lambda, args.score_scale, args.score_offset))
-        else:
-            logits, seg = model(batch)
-            loss = policy_loss(logits, seg, batch["mv_visits"], n)
+        with amp_ctx:
+            if args.net == "value":
+                logits = model(batch)
+                loss = value_loss(logits, value_target(batch, args.wdl_lambda, args.score_scale, args.score_offset))
+            else:
+                logits, seg = model(batch)
+                loss = policy_loss(logits, seg, batch["mv_visits"], n,
+                                   temp=args.policy_temp, kl=not args.ce_loss)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
@@ -175,11 +191,12 @@ def main():
         running += loss.item()
         if step % args.log_every == 0:
             dt = time.time() - t0
+            vram = f" vram {torch.cuda.max_memory_allocated(device)/1e9:.2f}GB" if device.type == "cuda" else ""
             print(f"step {step} loss {running / args.log_every:.4f} lr {lr_at(step, args):.2e} "
-                  f"pos/s {positions / dt:.0f}", flush=True)
+                  f"pos/s {positions / dt:.0f}{vram}", flush=True)
             running = 0.0
         if val_batches and step % args.val_every == 0:
-            v = validate(model, val_batches, args, device)
+            v = validate(model, val_batches, args, device, use_amp)
             print(f"step {step} val_loss {v:.4f}", flush=True)
             if v < best_val:
                 best_val = v
@@ -189,7 +206,7 @@ def main():
             save("last")
     save("last")
     if val_batches:
-        print(f"final val_loss {validate(model, val_batches, args, device):.4f} (best {best_val:.4f})")
+        print(f"final val_loss {validate(model, val_batches, args, device, use_amp):.4f} (best {best_val:.4f})")
     if args.export:
         model.eval()
         model.cpu()

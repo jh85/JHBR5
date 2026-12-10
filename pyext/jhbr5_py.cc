@@ -156,12 +156,14 @@ class BatchReader {
 
   py::dict Prepare(const std::vector<data::Record>& batch) {
     const size_t n = batch.size();
-    std::vector<int64_t> a_us, a_them, b, p, a_us_off{0}, a_them_off{0}, b_off{0}, p_off{0};
+    std::vector<int64_t> a_us, a_them, b, b_slot, p;
+    std::vector<int64_t> a_us_off{0}, a_them_off{0}, b_off{0}, b_slot_off{0}, p_off{0};
     std::vector<int64_t> a_us_kp, a_them_kp;
-    std::vector<int64_t> mv_bucket, mv_off{0};
+    std::vector<int64_t> v_bucket(n);
+    std::vector<int64_t> mv_bucket, mv_base_bucket, mv_off{0};
     std::vector<float> mv_visits, score(n), result(n);
     std::vector<int32_t> ply(n), n_moves(n);
-    std::vector<uint8_t> has_dist(n);
+    std::vector<uint8_t> has_dist(n), flags(n);
     nnue::FeatureList<nnue::kMaxActiveA> fa;
     nnue::FeatureList<nnue::kMaxActiveB> fb;
     nnue::FeatureList<nnue::kMaxActivePolicy> fp;
@@ -176,6 +178,7 @@ class BatchReader {
           throw std::runtime_error("record has an undecodable packed sfen");
         }
         const lczero::Color stm = board.side_to_move();
+        v_bucket[i] = nnue::ValueBucket(board);
         nnue::GroupAFeatures(board, stm, &fa);
         for (int f = 0; f < fa.n; ++f) {
           a_us.push_back(fa.idx[f]);
@@ -188,9 +191,11 @@ class BatchReader {
           a_them_kp.push_back(nnue::KPrelIndex(fa.idx[f]));
         }
         a_them_off.push_back(static_cast<int64_t>(a_them.size()));
-        nnue::GroupBFeatures(board, &fb);
+        const int n_slots = nnue::GroupBFeatures(board, &fb);
         b.insert(b.end(), fb.idx, fb.idx + fb.n);
         b_off.push_back(static_cast<int64_t>(b.size()));
+        b_slot.insert(b_slot.end(), fb.idx, fb.idx + n_slots);
+        b_slot_off.push_back(static_cast<int64_t>(b_slot.size()));
         nnue::PolicyFeatures(board, &fp);
         p.insert(p.end(), fp.idx, fp.idx + fp.n);
         p_off.push_back(static_cast<int64_t>(p.size()));
@@ -199,14 +204,18 @@ class BatchReader {
         result[i] = static_cast<float>(r.head.result);
         ply[i] = r.head.game_ply;
         has_dist[i] = r.head.n_dist > 0 || (move_fallback_ && r.head.move != 0);
+        flags[i] = r.head.flags;
 
         // Policy target: every legal move gets a bucket; visits from the
         // distribution (0 if absent).
         MoveList moves = board.GenerateLegalMoves();
+        const nnue::MoveBucketContext mb_ctx = nnue::MakeMoveBucketContext(board);
         n_moves[i] = moves.size();
         for (int m = 0; m < moves.size(); ++m) {
-          mv_bucket.push_back(see_ ? nnue::MoveBucketSee(board, moves[m])
-                                   : nnue::MoveBucket(board, moves[m]));
+          const int bk = see_ ? nnue::MoveBucketSee(board, mb_ctx, moves[m])
+                              : nnue::MoveBucket(board, mb_ctx, moves[m]);
+          mv_bucket.push_back(bk);
+          mv_base_bucket.push_back(nnue::BaseBucketOf(bk));
           float visits = 0.0f;
           if (r.dist.empty()) {
             if (move_fallback_ && r.head.move == moves[m].raw()) visits = 1.0f;
@@ -233,13 +242,18 @@ class BatchReader {
     d["a_them_kp"] = Vec(a_them_kp);
     d["b_idx"] = Vec(b);
     d["b_off"] = Vec(b_off);
+    d["b_slot_idx"] = Vec(b_slot);
+    d["b_slot_off"] = Vec(b_slot_off);
+    d["v_bucket"] = Vec(v_bucket);
     d["p_idx"] = Vec(p);
     d["p_off"] = Vec(p_off);
     d["score"] = Vec(score);
     d["result"] = Vec(result);
     d["ply"] = Vec(ply);
     d["has_dist"] = Vec(has_dist);
+    d["flags"] = Vec(flags);
     d["mv_bucket"] = Vec(mv_bucket);
+    d["mv_base_bucket"] = Vec(mv_base_bucket);
     d["mv_off"] = Vec(mv_off);
     d["mv_visits"] = Vec(mv_visits);
     d["n_moves"] = Vec(n_moves);
@@ -347,10 +361,14 @@ PYBIND11_MODULE(jhbr5, m) {
   m.doc() = "JHBR5 engine bindings: feature mapping, move buckets, record I/O";
   EnsureInit();
 
+  m.attr("KING_BUCKETS") = nnue::kKingBuckets;
+  m.attr("VALUE_STACKS") = nnue::kValueStacks;
   m.attr("GROUP_A_INPUTS") = nnue::kGroupAInputs;
   m.attr("GROUP_B_INPUTS") = nnue::kGroupBInputs;
+  m.attr("KING_ZONE_INPUTS") = nnue::kKingZoneInputs;
   m.attr("POLICY_INPUTS") = nnue::kPolicyInputs;
   m.attr("NUM_SLOTS") = nnue::kNumSlots;
+  m.attr("BASE_BUCKETS") = nnue::kBaseBuckets;
   m.attr("NUM_BUCKETS") = nnue::kNumBuckets;
   m.attr("NUM_BUCKETS_SEE") = nnue::kNumBucketsSee;
   m.attr("KPREL_INPUTS") = nnue::kKPrelInputs;
@@ -376,17 +394,30 @@ PYBIND11_MODULE(jhbr5, m) {
     for (py::ssize_t i = 0; i < r.shape(0); ++i) o(i) = nnue::KPrelIndex(static_cast<int>(r(i)));
     return out;
   }, "King-relative factoriser index for group-A feature indices (training only)");
+  m.def("base_bucket_of", [](py::array_t<int64_t> idx) {
+    auto r = idx.unchecked<1>();
+    py::array_t<int64_t> out(r.shape(0));
+    auto o = out.mutable_unchecked<1>();
+    for (py::ssize_t i = 0; i < r.shape(0); ++i) o(i) = nnue::BaseBucketOf(static_cast<int>(r(i)));
+    return out;
+  }, "Base move bucket in [0, BASE_BUCKETS) for policy output rows (factorised training)");
   m.def("bucket_table_id", [](bool see) { return nnue::BucketTableId(see); }, py::arg("see") = true);
 
+  m.def("value_bucket", [](const std::string& sfen) {
+    return nnue::ValueBucket(BoardFromSfen(sfen));
+  }, "Phase output stack bucket in [0, VALUE_STACKS) for an sfen");
   m.def("value_features", [](const std::string& sfen) {
     ShogiBoard b = BoardFromSfen(sfen);
     nnue::FeatureList<nnue::kMaxActiveA> a1, a2;
     nnue::FeatureList<nnue::kMaxActiveB> fb;
     nnue::GroupAFeatures(b, b.side_to_move(), &a1);
     nnue::GroupAFeatures(b, ~b.side_to_move(), &a2);
-    nnue::GroupBFeatures(b, &fb);
-    return py::make_tuple(ToArray(a1), ToArray(a2), ToArray(fb));
-  }, "Group A (stm frame), group A (opponent frame) and group B indices for an sfen");
+    const int n_slots = nnue::GroupBFeatures(b, &fb);
+    py::array_t<int64_t> b_slots(n_slots);
+    auto r = b_slots.mutable_unchecked<1>();
+    for (int i = 0; i < n_slots; ++i) r(i) = fb.idx[i];
+    return py::make_tuple(ToArray(a1), ToArray(a2), ToArray(fb), b_slots, nnue::ValueBucket(b));
+  }, "Group A (stm), Group A (opp), Group B, Group B slots (<NUM_SLOTS), and phase stack bucket");
   m.def("policy_features", [](const std::string& sfen) {
     ShogiBoard b = BoardFromSfen(sfen);
     nnue::FeatureList<nnue::kMaxActivePolicy> f;

@@ -177,10 +177,20 @@ void Search::ApplyRootNoise() {
     sum += x;
   }
   if (sum <= 0.0f) return;
+  float sum_sq = 0.0f;
+  float visited_p = 0.0f;
   for (int i = 0; i < root_->child_num; ++i) {
-    root_->child[i].nnrate = (1.0f - eps) * root_->child[i].nnrate + eps * noise[i] / sum;
+    const float p = (1.0f - eps) * root_->child[i].nnrate + eps * noise[i] / sum;
+    root_->child[i].nnrate = p;
+    sum_sq += p * p;
+    if (root_->child[i].move_count.load(std::memory_order_acquire) > 0) {
+      visited_p += p;
+    }
   }
-  root_->visited_nnrate.store(0.0f, std::memory_order_release);
+  root_->gini_impurity.store(std::clamp(1.0f - sum_sq, 0.0f, 1.0f),
+                             std::memory_order_release);
+  root_->visited_nnrate.store(std::clamp(visited_p, 0.0f, 1.0f),
+                              std::memory_order_release);
 }
 
 void Search::RejectRootMates() {
@@ -378,6 +388,10 @@ unsigned UCTSearcher::SelectMaxUcbChild(child_node_t* parent,
   params.c_base = is_root ? cfg.c_base_root : cfg.c_base;
   params.fpu_reduction =
       is_root ? cfg.c_fpu_reduction_root : cfg.c_fpu_reduction;
+  params.fpu_policy_scale =
+      is_root ? cfg.fpu_policy_scale_root : cfg.fpu_policy_scale;
+  params.gini_scale = is_root ? cfg.gini_scale_root : cfg.gini_scale;
+  params.gini_base = is_root ? cfg.gini_base_root : cfg.gini_base;
   return SelectPuctChild(parent, current, params);
 }
 
@@ -445,10 +459,20 @@ void UCTSearcher::ComputePriors(const ShogiBoard& board, uct_node_t* node,
     sum += logits[i];
   }
   const float inv = sum > 0.0f && std::isfinite(sum) ? 1.0f / sum : 0.0f;
+  float sum_sq = 0.0f;
+  float visited_p = 0.0f;
   for (int i = 0; i < n; ++i) {
-    node->child[i].nnrate = inv > 0.0f ? logits[i] * inv : 1.0f / static_cast<float>(n);
+    const float p = inv > 0.0f ? logits[i] * inv : 1.0f / static_cast<float>(n);
+    node->child[i].nnrate = p;
+    sum_sq += p * p;
+    if (node->child[i].move_count.load(std::memory_order_acquire) > 0) {
+      visited_p += p;
+    }
   }
-  node->visited_nnrate.store(0.0f, std::memory_order_release);
+  node->gini_impurity.store(std::clamp(1.0f - sum_sq, 0.0f, 1.0f),
+                            std::memory_order_release);
+  node->visited_nnrate.store(std::clamp(visited_p, 0.0f, 1.0f),
+                             std::memory_order_release);
 }
 
 PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
@@ -732,6 +756,76 @@ SearchResult Search::BuildResult() const {
     result.root_visits.emplace_back(c.move, std::max(0, c.move_count.load(std::memory_order_acquire)));
   }
   return result;
+}
+
+bool Search::SampleOffPvNode(int min_visits, int max_depth,
+                             std::mt19937_64* rng, OffPvSample* out) const {
+  if (!root_ || !root_->IsExpanded() || root_->child_num < 2 || !rng || !out) {
+    return false;
+  }
+  const uct_node_t* node = root_;
+  out->path.clear();
+  out->visits.clear();
+  bool took_off_pv = false;
+  const int target_depth =
+      1 + static_cast<int>((*rng)() % static_cast<uint64_t>(std::max(1, max_depth)));
+
+  for (int d = 0; d < target_depth; ++d) {
+    if (!node || !node->IsExpanded() || node->child_num == 0 || !node->child) break;
+    const unsigned best_idx = SelectBestChild(node);
+    std::vector<int> candidates;
+    candidates.reserve(node->child_num);
+    for (int i = 0; i < node->child_num; ++i) {
+      const auto& ch = node->child[i];
+      if (ch.IsWin() || ch.IsLose() || ch.IsDraw()) continue;
+      const int v = ch.move_count.load(std::memory_order_acquire);
+      if (v < min_visits) continue;
+      const uct_node_t* nxt = ch.node.get();
+      if (!nxt || !nxt->IsExpanded() || nxt->child_num == 0) continue;
+      if (!took_off_pv && static_cast<unsigned>(i) == best_idx) continue;
+      candidates.push_back(i);
+    }
+    if (candidates.empty()) {
+      // Allow stepping down PV if we haven't branched off yet, so deeper off-PV
+      // branches can still be reached.
+      if (!took_off_pv && d + 1 < target_depth) {
+        const auto& ch = node->child[best_idx];
+        const uct_node_t* nxt = ch.node.get();
+        if (nxt && nxt->IsExpanded() && nxt->child_num > 0 &&
+            ch.move_count.load(std::memory_order_acquire) >= min_visits) {
+          out->path.push_back(ch.move);
+          node = nxt;
+          continue;
+        }
+      }
+      break;
+    }
+    const int pick = candidates[static_cast<size_t>((*rng)() % candidates.size())];
+    if (static_cast<unsigned>(pick) != best_idx) took_off_pv = true;
+    out->path.push_back(node->child[pick].move);
+    node = node->child[pick].node.get();
+  }
+
+  if (!took_off_pv || out->path.empty() || !node || !node->IsExpanded() ||
+      node->child_num == 0) {
+    return false;
+  }
+  const unsigned best = SelectBestChild(node);
+  const auto& ch = node->child[best];
+  const int n = ch.move_count.load(std::memory_order_acquire);
+  if (n <= 0) return false;
+  const float q = ch.IsLose() ? 1.0f
+                  : ch.IsWin() ? 0.0f
+                  : ch.win.load(std::memory_order_acquire) / static_cast<float>(n);
+  if (!std::isfinite(q)) return false;
+  out->best_move = ch.move;
+  out->q = std::clamp(q, 0.0f, 1.0f);
+  out->visits.reserve(node->child_num);
+  for (int i = 0; i < node->child_num; ++i) {
+    const int v = node->child[i].move_count.load(std::memory_order_acquire);
+    if (v > 0) out->visits.emplace_back(node->child[i].move, v);
+  }
+  return !out->visits.empty();
 }
 
 }  // namespace dlshogi_mcts

@@ -244,21 +244,27 @@ void USIEngine::CmdUsi() {
   Send("option name PstWinThreshold type string default 0.5655");
   Send("option name PstWinMax type string default 1.6260");
   Send("option name PstBase type string default 0.0960");
-  Send("option name DrawScale type string default 0.0");
+  Send("option name DrawScale type string default 0.325");
   Send("option name DrawQuadratic type string default 0.0");
   Send("option name RootDistOutput type check default false");
-  Send("option name CInit type string default 1.25");
-  Send("option name CBase type string default 19652.0");
-  Send("option name FpuReduction type string default 0.27");
-  Send("option name CInitRoot type string default 1.25");
-  Send("option name CBaseRoot type string default 19652.0");
+  Send("option name CInit type string default 1.171");
+  Send("option name CBase type string default 16903.0");
+  Send("option name FpuReduction type string default 0.300");
+  Send("option name CInitRoot type string default 1.273");
+  Send("option name CBaseRoot type string default 13229.0");
   Send("option name FpuReductionRoot type string default 0.0");
+  Send("option name GiniScale type string default 0.466");
+  Send("option name GiniBase type string default 0.595");
+  Send("option name GiniScaleRoot type string default 0.0");
+  Send("option name GiniBaseRoot type string default 1.0");
+  Send("option name FpuPolicyScale type string default 0.022");
+  Send("option name FpuPolicyScaleRoot type string default 0.0");
   Send("option name DrawValueBlack type string default 0.5");
   Send("option name DrawValueWhite type string default 0.5");
   Send("option name ResignThreshold type string default 0.01");
   Send("option name InfoIntervalMs type spin default 1000 min 100 max 10000");
   Send("option name LeafMateMode type combo default shallow var off var shallow");
-  Send("option name LeafMateDepth type spin default 5 min 1 max 7");
+  Send("option name LeafMateDepth type spin default 1 min 0 max 7");
   Send("option name RootMateDepth type spin default 7 min 0 max 7");
   Send("option name MaxMovesToDraw type spin default 100000 min 1 max 100000");
   Send("option name MaxMoveTime type spin default 0 min 0 max 300000");
@@ -415,6 +421,12 @@ void USIEngine::RegisterOptionParsers() {
   option_parsers_["pstbase"] = float_option(&dlshogi_mcts::SearchConfig::pst_base, 0.01f, 1.0f);
   option_parsers_["drawscale"] = float_option(&dlshogi_mcts::SearchConfig::draw_scale, 0.0f, 5.0f);
   option_parsers_["drawquadratic"] = float_option(&dlshogi_mcts::SearchConfig::draw_quadratic, -5.0f, 5.0f);
+  option_parsers_["giniscale"] = float_option(&dlshogi_mcts::SearchConfig::gini_scale, 0.0f, 5.0f);
+  option_parsers_["ginibase"] = float_option(&dlshogi_mcts::SearchConfig::gini_base, 0.1f, 3.0f);
+  option_parsers_["giniscaleroot"] = float_option(&dlshogi_mcts::SearchConfig::gini_scale_root, 0.0f, 5.0f);
+  option_parsers_["ginibaseroot"] = float_option(&dlshogi_mcts::SearchConfig::gini_base_root, 0.1f, 3.0f);
+  option_parsers_["fpupolicyscale"] = float_option(&dlshogi_mcts::SearchConfig::fpu_policy_scale, 0.0f, 1.0f);
+  option_parsers_["fpupolicyscaleroot"] = float_option(&dlshogi_mcts::SearchConfig::fpu_policy_scale_root, 0.0f, 1.0f);
 
   option_parsers_["cinit"] = option_parsers_["c_init"] =
       [this, reset_search](const std::string& /*name*/,
@@ -534,8 +546,8 @@ void USIEngine::RegisterOptionParsers() {
   option_parsers_["leafmatedepth"] =
       [this, reset_search](const std::string& /*name*/,
                            const std::string& value) {
-        int depth = std::clamp(ParseInt(value), 1, 7);
-        if (depth % 2 == 0) --depth;
+        int depth = std::clamp(ParseInt(value), 0, 7);
+        if (depth > 0 && depth % 2 == 0) --depth;
         search_config_.leaf_mate_depth = depth;
         reset_search();
         return OptionSetResult::kSetAndLog;

@@ -61,8 +61,11 @@ constexpr int HandSlot(int owner, int hand_kind, int count_index /*1-based*/) {
 // ---------------------------------------------------------------------------
 // Value net input groups.
 // ---------------------------------------------------------------------------
-// Group A: king-relative slots, one table shared by the two frames.
-constexpr int kGroupAInputs = 81 * kNumSlots;                   // 189,864
+// Horizontal mirroring: king files 5..8 mirror to 3..0 (45 canonical king squares).
+constexpr int kKingBuckets = 45;
+
+// Group A: horizontally-mirrored king-relative slots, one table shared by both frames.
+constexpr int kGroupAInputs = kKingBuckets * kNumSlots;         // 105,480
 constexpr int kMaxActiveA = 128;   // 38 in legal positions; test/tsume sfens may exceed
 
 // Training-only virtual feature for group A (docs/DESIGN.md §9.3): board
@@ -83,12 +86,23 @@ constexpr int KPrelIndex(int group_a_index) {
   return owner_tid * kKPrelOffsets + dx * 17 + dy;
 }
 
-// Group B: absolute slots (stm frame) + attacker->target threat pairs.
+// Group B: absolute slots (stm frame) + attacker->target threat pairs +
+// Shogi king-zone / drop-threat features.
 constexpr int kPairsPerOwner = 8228;    // verified at Init()
 constexpr int kThreatClasses = 16;      // target owner (2) x type class (8)
 constexpr int kThreatInputs = 2 * kPairsPerOwner * kThreatClasses;  // 263,296
-constexpr int kGroupBInputs = kNumSlots + kThreatInputs;            // 265,640
-constexpr int kMaxActiveB = 512;        // 38 slots + threat pairs (bounded well below)
+constexpr int kKingZoneOff = kNumSlots + kThreatInputs;             // 265,640
+constexpr int kKingRingStates = 8;      // off-board, own safe/att, enemy, empty x (att,def)
+constexpr int kKingZoneRingInputs = 2 * 8 * kKingRingStates;        // 128
+constexpr int kKingZoneEscapeInputs = 2 * 9;                        // 18
+constexpr int kKingZoneCheckInputs = 2 * 2;                         // 4
+constexpr int kKingZoneDropRingInputs = 2 * kHandKinds * 8 * 2;     // 224
+constexpr int kKingZoneCheckDropInputs = 2 * kHandKinds * 4;        // 56
+constexpr int kKingZoneInputs =
+    kKingZoneRingInputs + kKingZoneEscapeInputs + kKingZoneCheckInputs +
+    kKingZoneDropRingInputs + kKingZoneCheckDropInputs;             // 430
+constexpr int kGroupBInputs = kKingZoneOff + kKingZoneInputs;       // 266,070
+constexpr int kMaxActiveB = 640;        // 38 slots + threat pairs + king-zone/drop threats
 
 // Threat target class: P 0, L 1, N 2, S 3, gold-like 4, bishop-like 5,
 // rook-like 6, king 7.
@@ -109,31 +123,73 @@ constexpr int ThreatClass(int tid) {
 }
 
 // ---------------------------------------------------------------------------
-// Policy net inputs (stm frame): piece-square (king included) x {plain,
-// attacked by them, defended by us, both} + hand slots.
+// Policy net inputs (horizontally-mirrored stm frame):
+//   [0, 9072)        board piece-square x {plain, att_them, def_us, both}
+//   [9072, 9148)     hand slots (76)
+//   [9148, 9848)     own-king 5x5 local piece offsets (2 * 14 * 25 = 700)
+//   [9848, 10548)    enemy-king 5x5 local piece offsets (2 * 14 * 25 = 700)
+//   [10548, 10579)   own check count (3) + checker (tid x adj/slide = 28)
+//   [10579, 10707)   both king-ring statuses (2 * 8 * 8 = 128)
+//   [10707, 10763)   checking-drop availability (2 * 7 * 4 = 56)
+//   [10763, 10819)   our hand x attacked empty enemy-king-ring square (7 * 8 = 56)
 // ---------------------------------------------------------------------------
-constexpr int kPolicyBoardInputs = kBoardSlots * 4;             // 9072
-constexpr int kPolicyInputs = kPolicyBoardInputs + kHandSlots;  // 9148
-constexpr int kMaxActivePolicy = 40 + 2 * kHandSlotsPerOwner;   // 116 (hard bound)
+constexpr int kPolicyBoardInputs = kBoardSlots * 4;                      // 9072
+constexpr int kPolicyHandOff = kPolicyBoardInputs;                       // 9072
+constexpr int kPolicyOwnKingLocalOff = kPolicyHandOff + kHandSlots;      // 9148
+constexpr int kPolicyKingLocalSize = 2 * kTypeIds * 25;                  // 700
+constexpr int kPolicyOppKingLocalOff =
+    kPolicyOwnKingLocalOff + kPolicyKingLocalSize;                       // 9848
+constexpr int kPolicyCheckOff =
+    kPolicyOppKingLocalOff + kPolicyKingLocalSize;                       // 10548
+constexpr int kPolicyCheckSize = 3 + kTypeIds * 2;                       // 31
+constexpr int kPolicyRingOff = kPolicyCheckOff + kPolicyCheckSize;       // 10579
+constexpr int kPolicyCheckDropOff = kPolicyRingOff + kKingZoneRingInputs;// 10707
+constexpr int kPolicyDropRingOff =
+    kPolicyCheckDropOff + kKingZoneCheckDropInputs;                      // 10763
+constexpr int kPolicyDropRingSize = kHandKinds * 8;                      // 56
+constexpr int kPolicyInputs = kPolicyDropRingOff + kPolicyDropRingSize;  // 10819
+constexpr int kMaxActivePolicy = 256;
 
 // ---------------------------------------------------------------------------
-// Move buckets (stm frame), see move_buckets.cc.
+// Move buckets (horizontally-mirrored stm frame), see move_buckets.cc.
+//   Base buckets: plain (8115) + promo (1397) + drop (531) = 10043
+//   Context-enriched buckets (before SEE doubling):
+//     board (plain + promo = 9512) x {non-check, check}                 = 19024
+//     drop  (531) x {normal, enemy_king_ring, own_king_ring} x {nc, ck} = 3186
+//     total kNumBuckets                                                 = 22210
+//   With SEE doubling: kNumBucketsSee = 2 * kNumBuckets                 = 44420
 // ---------------------------------------------------------------------------
 constexpr int kPlainBuckets = 8115;
 constexpr int kPromoBuckets = 1397;
+constexpr int kBoardBaseBuckets = kPlainBuckets + kPromoBuckets;         // 9,512
 constexpr int kDropBuckets = 531;
-constexpr int kNumBuckets = kPlainBuckets + kPromoBuckets + kDropBuckets;  // 10,043
-constexpr int kNumBucketsSee = 2 * kNumBuckets;                            // 20,086
+constexpr int kBaseBuckets = kBoardBaseBuckets + kDropBuckets;           // 10,043
+constexpr int kBoardContextBuckets = 2 * kBoardBaseBuckets;              // 19,024
+constexpr int kDropContexts = 6;                                         // 3 zones x 2 check
+constexpr int kDropContextBuckets = kDropContexts * kDropBuckets;        // 3,186
+constexpr int kNumBuckets = kBoardContextBuckets + kDropContextBuckets;  // 22,210
+constexpr int kNumBucketsSee = 2 * kNumBuckets;                          // 44,420
 constexpr int kSeeThreshold = -90;
 
+// Map any policy output row index (with or without SEE doubling) back to its
+// canonical base move bucket in [0, kBaseBuckets), for factorized training.
+constexpr int BaseBucketOf(int row) {
+  const int b = row >= kNumBuckets ? row - kNumBuckets : row;
+  if (b < kBoardContextBuckets) {
+    return b >= kBoardBaseBuckets ? b - kBoardBaseBuckets : b;
+  }
+  return kBoardBaseBuckets + ((b - kBoardContextBuckets) % kDropBuckets);
+}
+
 // ---------------------------------------------------------------------------
-// Quantisation constants.
+// Quantisation & network head constants.
 // ---------------------------------------------------------------------------
 constexpr int kQA = 128;          // L1 weight scale and activation clamp
 constexpr int kPolicyShift = 2;   // pairwise product >> 2 in the policy net (Monty FACTOR = 32)
 constexpr int kPolicyFactor = 32;
 constexpr int kPolicyQB = 128;    // policy readout weight scale
 constexpr int kQPst = 256;        // PST skip weight scale
+constexpr int kValueStacks = 8;   // phase-conditioned output stacks (L2 -> L3 -> L4)
 constexpr int kValueL2 = 16;
 constexpr int kValueL3 = 32;
 
@@ -144,12 +200,22 @@ struct Wdl {
   float Score() const { return win + 0.5f * draw; }
 };
 
-// Perspective helpers. FrameSq maps a real square into frame p (180° rotation
-// for WHITE). OwnSq maps into a piece's own frame (the frame of its colour).
+// Perspective & horizontal-mirroring helpers.
+// FrameSq maps a real square into frame p (180° rotation for WHITE).
+// MirrorSq mirrors file x -> 8 - x while preserving rank.
 constexpr int FrameSq(Color p, Square sq) {
   return p == BLACK ? sq.as_idx() : 80 - sq.as_idx();
 }
 constexpr int OwnSq(Color c, Square sq) { return FrameSq(c, sq); }
+constexpr int MirrorSq(int sq) { return (8 - (sq / 9)) * 9 + (sq % 9); }
+constexpr bool ShouldMirrorKingSq(int frame_ksq) { return (frame_ksq / 9) > 4; }
+constexpr int CanonicalKingBucket(int frame_ksq) {
+  return ShouldMirrorKingSq(frame_ksq) ? MirrorSq(frame_ksq) : frame_ksq;
+}
+constexpr int FrameSqM(Color p, Square sq, bool mirror) {
+  const int f = FrameSq(p, sq);
+  return mirror ? MirrorSq(f) : f;
+}
 
 // A fixed-capacity list of active feature indices.
 template <int N>

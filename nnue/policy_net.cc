@@ -42,6 +42,7 @@ PolicyScratch::PolicyScratch(const PolicyNet& net)
 
 void PolicyScratch::ComputeHidden(const ShogiBoard& board) {
   ++expansions_;
+  mb_ctx_ = MakeMoveBucketContext(board);
   PolicyFeatures(board, &feats_);
   const size_t stride = static_cast<size_t>(l1_);
   for (int i = 0; i < feats_.n; ++i) simd::Prefetch(net_->l1_w + feats_.idx[i] * stride);
@@ -53,7 +54,8 @@ void PolicyScratch::ComputeHidden(const ShogiBoard& board) {
 }
 
 int PolicyScratch::Bucket(const ShogiBoard& board, Move m) const {
-  return net_->see_doubling() ? MoveBucketSee(board, m) : MoveBucket(board, m);
+  return net_->see_doubling() ? MoveBucketSee(board, mb_ctx_, m)
+                              : MoveBucket(board, mb_ctx_, m);
 }
 
 float PolicyScratch::Logit(const ShogiBoard& board, Move m) const {
@@ -69,7 +71,25 @@ float PolicyScratch::Logit(const ShogiBoard& board, Move m) const {
 void PolicyScratch::Logits(const ShogiBoard& board, const MoveList& moves,
                            float* logits) {
   ComputeHidden(board);
-  for (int i = 0; i < moves.size(); ++i) logits[i] = Logit(board, moves[i]);
+  const int n = moves.size();
+  const int half = l1_ / 2;
+  const float inv_scale = 1.0f / static_cast<float>(kQA * kPolicyFactor);
+  const float inv_qb = 1.0f / static_cast<float>(kPolicyQB);
+  int buckets[lczero::kMaxLegalMoves];
+  for (int i = 0; i < n; ++i) buckets[i] = Bucket(board, moves[i]);
+  for (int i = 0; i < n; ++i) {
+    if (i + 2 < n) {
+      const int8_t* next_row =
+          net_->out_w + static_cast<size_t>(buckets[i + 2]) * half;
+      for (int off = 0; off < half; off += 64) simd::Prefetch(next_row + off);
+    }
+    const int bk = buckets[i];
+    const int8_t* row = net_->out_w + static_cast<size_t>(bk) * half;
+    const int32_t dot = simd::DotI16I8(hl_.data(), row, half);
+    const float pre = static_cast<float>(dot) * inv_scale +
+                      static_cast<float>(net_->out_b[bk]);
+    logits[i] = pre * inv_qb;
+  }
 }
 
 }  // namespace jhbr5::nnue

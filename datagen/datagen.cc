@@ -54,6 +54,9 @@ struct Options {
   int root_mate_depth = 0;
   int eval_cache_mb = 16;
   int tree_memory_mb = 512;
+  float offpv_prob = 0.0f;
+  int offpv_min_visits = 16;
+  int offpv_max_depth = 3;
   uint64_t seed = 0;
   int report_every = 50;
 };
@@ -102,6 +105,9 @@ bool Parse(int argc, char** argv, Options* o) {
     OPT_INT("--root-mate-depth", root_mate_depth)
     OPT_INT("--eval-cache-mb", eval_cache_mb)
     OPT_INT("--tree-memory-mb", tree_memory_mb)
+    OPT_FLT("--offpv-prob", offpv_prob)
+    OPT_INT("--offpv-min-visits", offpv_min_visits)
+    OPT_INT("--offpv-max-depth", offpv_max_depth)
     if (a == "--seed") { if (!next(&v)) return false; o->seed = std::strtoull(v.c_str(), nullptr, 10); continue; }
     OPT_INT("--report-every", report_every)
 #undef OPT_STR
@@ -113,9 +119,21 @@ bool Parse(int argc, char** argv, Options* o) {
   return true;
 }
 
+// Exact inverse of JHBR5's wdl_from_score(cp, scale=340, offset=270) so
+// self-play search Q values stay calibration-consistent across generations.
 int ScoreToCp(float q) {
-  q = std::clamp(q, 0.001f, 0.999f);
-  return static_cast<int>(-std::log(1.0f / q - 1.0f) * 756.0f);
+  q = std::clamp(q, 1e-5f, 1.0f - 1e-5f);
+  if (std::fabs(q - 0.5f) < 1e-6f) return 0;
+  float lo = -12000.0f, hi = 12000.0f;
+  for (int it = 0; it < 28; ++it) {
+    const float mid = 0.5f * (lo + hi);
+    const float w = 1.0f / (1.0f + std::exp(-(mid - 270.0f) / 340.0f));
+    const float l = 1.0f / (1.0f + std::exp(-(-mid - 270.0f) / 340.0f));
+    const float e = 0.5f * (1.0f + w - l);
+    if (e < q) lo = mid;
+    else hi = mid;
+  }
+  return static_cast<int>(std::lround(0.5f * (lo + hi)));
 }
 
 struct PositionRecord {
@@ -124,6 +142,7 @@ struct PositionRecord {
   Move best;
   int ply;
   Color stm;
+  bool is_offpv = false;
   std::vector<std::pair<Move, int>> dist;
 };
 
@@ -250,6 +269,24 @@ class Worker {
       rec.dist = result.root_visits;
       game.push_back(std::move(rec));
 
+      if (o.offpv_prob > 0.0f &&
+          std::uniform_real_distribution<float>(0.0f, 1.0f)(rng_) < o.offpv_prob) {
+        dlshogi_mcts::OffPvSample off;
+        if (search_->SampleOffPvNode(o.offpv_min_visits, o.offpv_max_depth, &rng_, &off)) {
+          ShogiBoard ob = board;
+          for (Move om : off.path) ob.DoMove(om);
+          PositionRecord orec;
+          orec.sfen = ob.ToSfen();
+          orec.score_cp = ScoreToCp(off.q);
+          orec.best = off.best_move;
+          orec.ply = ob.ply() + 1;
+          orec.stm = ob.side_to_move();
+          orec.is_offpv = true;
+          orec.dist = std::move(off.visits);
+          game.push_back(std::move(orec));
+        }
+      }
+
       if (result.root_q < o.resign_threshold) {
         if (++low_q[stm] >= o.resign_plies && !no_resign) { outcome = -sign; break; }
       } else {
@@ -277,8 +314,10 @@ class Worker {
       r.head.move = p.best.raw();
       r.head.game_ply = static_cast<uint16_t>(p.ply);
       const int sign = p.stm == BLACK ? 1 : -1;
-      r.head.result = static_cast<int8_t>(outcome * sign);
-      r.head.flags = data::kSelfPlay | (no_resign ? 0 : data::kResignAdjudicated);
+      r.head.result = p.is_offpv ? static_cast<int8_t>(0)
+                                 : static_cast<int8_t>(outcome * sign);
+      r.head.flags = data::kSelfPlay | (no_resign ? 0 : data::kResignAdjudicated) |
+                     (p.is_offpv ? static_cast<uint8_t>(32) : static_cast<uint8_t>(0));
       int max_v = 0;
       for (const auto& [m, v] : p.dist) max_v = std::max(max_v, v);
       for (const auto& [m, v] : p.dist) {

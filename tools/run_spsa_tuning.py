@@ -109,6 +109,15 @@ ROOT_PUCT = (
     Parameter("FpuReductionRoot", 0.0, 0.0, 0.4),
 )
 
+MONTY_EXTRA = (
+    Parameter("GiniScale", 0.8, 0.0, 2.5),
+    Parameter("GiniBase", 0.6, 0.2, 1.5),
+    Parameter("FpuPolicyScale", 0.02, 0.0, 0.25),
+    Parameter("DrawScale", 0.5, 0.0, 3.0),
+    Parameter("ButterflyDivisor", 17179.0, 2000.0, 65536.0, "log", "int"),
+    Parameter("ButterflyReduction", 8358.0, 1000.0, 32768.0, "log", "int"),
+)
+
 
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -184,6 +193,8 @@ def merge_parameters(preset: str, overrides: list[Parameter]) -> list[Parameter]
         parameters = list(NONROOT_PUCT)
     elif preset == "puct":
         parameters = [*NONROOT_PUCT, *ROOT_PUCT]
+    elif preset == "monty":
+        parameters = [*NONROOT_PUCT, *ROOT_PUCT, *MONTY_EXTRA]
     else:  # pragma: no cover - argparse constrains this
         raise ValueError(f"unknown preset: {preset}")
 
@@ -358,7 +369,7 @@ class SpsaRun:
         self.repo = Path(__file__).resolve().parent.parent
         self.wrapper = self.repo / "tools" / "run_strength_test.sh"
         self.engine = args.engine.expanduser().resolve()
-        self.model = args.model.expanduser().resolve()
+        self.model = args.model.expanduser().resolve() if args.model else None
         self.openings = args.openings.expanduser().resolve()
         self.confirmation_openings = (
             args.confirmation_openings.expanduser().resolve()
@@ -378,13 +389,15 @@ class SpsaRun:
                 + ", ".join(overlap)
             )
 
-        for path, label in (
+        checks = [
             (self.engine, "engine"),
-            (self.model, "model"),
             (self.openings, "openings"),
             (self.confirmation_openings, "confirmation openings"),
             (self.wrapper, "strength-test wrapper"),
-        ):
+        ]
+        if self.model is not None:
+            checks.append((self.model, "model"))
+        for path, label in checks:
             if not path.is_file():
                 raise SystemExit(f"{label} does not exist: {path}")
 
@@ -399,7 +412,7 @@ class SpsaRun:
         stable = {
             "schema": SCHEMA,
             "engine": artifact(self.engine),
-            "model": artifact(self.model),
+            "model": artifact(self.model) if self.model is not None else None,
             "openings": artifact(self.openings),
             "confirmation_openings": artifact(self.confirmation_openings),
             "parameters": [parameter.as_dict() for parameter in self.parameters],
@@ -591,11 +604,13 @@ class SpsaRun:
         return command
 
     def candidate_options(self, units: list[float]) -> dict[str, str]:
-        return {
-            "OnnxModel": str(self.model),
+        opts = {
             **self.fixed_options,
             **formatted_parameter_options(self.parameters, units),
         }
+        if self.model is not None:
+            opts["OnnxModel"] = str(self.model)
+        return opts
 
     def run_match(self, command: list[str], output: Path) -> dict[str, Any]:
         print("+ " + shlex.join(command), flush=True)
@@ -847,11 +862,11 @@ class SpsaRun:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", required=True, type=Path)
-    parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--model", type=Path, default=None)
     parser.add_argument("--openings", required=True, type=Path)
     parser.add_argument(
         "--preset",
-        choices=("nonroot-puct", "puct", "none"),
+        choices=("nonroot-puct", "puct", "monty", "none"),
         default="nonroot-puct",
         help="built-in parameter set (default: nonroot-puct)",
     )

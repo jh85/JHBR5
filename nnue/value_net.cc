@@ -29,17 +29,18 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
   }
   const auto L1 = static_cast<uint64_t>(l1_);
   const uint64_t half3 = 3 * L1 / 2;
+  const uint64_t S = static_cast<uint64_t>(kValueStacks);
   a_w = file_.TensorAs<int8_t>("a_w", DType::kI8, {kGroupAInputs, L1}, err);
   a_b = file_.TensorAs<int16_t>("a_b", DType::kI16, {L1}, err);
   b_w = file_.TensorAs<int8_t>("b_w", DType::kI8, {kGroupBInputs, L1}, err);
   b_b = file_.TensorAs<int16_t>("b_b", DType::kI16, {L1}, err);
-  l2_w = file_.TensorAs<int16_t>("l2_w", DType::kI16, {kValueL2, half3}, err);
-  l2_b = file_.TensorAs<int16_t>("l2_b", DType::kI16, {kValueL2}, err);
-  l3_w = file_.TensorAs<float>("l3_w", DType::kF32, {kValueL3, kValueL2}, err);
-  l3_b = file_.TensorAs<float>("l3_b", DType::kF32, {kValueL3}, err);
-  l4_w = file_.TensorAs<float>("l4_w", DType::kF32, {3, kValueL3}, err);
-  l4_b = file_.TensorAs<float>("l4_b", DType::kF32, {3}, err);
-  pst = file_.TensorAs<int16_t>("pst", DType::kI16, {kGroupBInputs, 3}, err);
+  l2_w = file_.TensorAs<int16_t>("l2_w", DType::kI16, {S, kValueL2, half3}, err);
+  l2_b = file_.TensorAs<int16_t>("l2_b", DType::kI16, {S, kValueL2}, err);
+  l3_w = file_.TensorAs<float>("l3_w", DType::kF32, {S, kValueL3, kValueL2}, err);
+  l3_b = file_.TensorAs<float>("l3_b", DType::kF32, {S, kValueL3}, err);
+  l4_w = file_.TensorAs<float>("l4_w", DType::kF32, {S, 3, kValueL3}, err);
+  l4_b = file_.TensorAs<float>("l4_b", DType::kF32, {S, 3}, err);
+  pst = file_.TensorAs<int16_t>("pst", DType::kI16, {kNumSlots, 3}, err);
   return a_w && a_b && b_w && b_b && l2_w && l2_b && l3_w && l3_b && l4_w &&
          l4_b && pst;
 }
@@ -47,7 +48,7 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
 ValueScratch::ValueScratch(const ValueNet& net)
     : net_(&net),
       l1_(net.l1()),
-      cache_acc_(static_cast<size_t>(2) * 81 * net.l1()),
+      cache_acc_(static_cast<size_t>(2) * kKingBuckets * net.l1()),
       acc_b_(net.l1()),
       act_(static_cast<size_t>(3) * net.l1() / 2) {
   Reset();
@@ -61,13 +62,15 @@ void ValueScratch::Reset() {
 }
 
 const int16_t* ValueScratch::RefreshFrame(const ShogiBoard& board, Color p) {
-  const int k = KingFrameSq(board, p);
-  int16_t* acc = cache_acc_.data() + (static_cast<size_t>(p) * 81 + k) * l1_;
+  bool mirror = false;
+  const int k = KingBucket(board, p, &mirror);
+  int16_t* acc = cache_acc_.data() + (static_cast<size_t>(p) * kKingBuckets + k) * l1_;
   FrameState* st = &state_[p][k];
-  if (!st->initialized) {
+  if (!st->initialized || st->mirrored != mirror) {
     simd::CopyBias(acc, net_->a_b, l1_);
     std::memset(st->pieces, 0, sizeof(st->pieces));
     std::memset(st->hand, 0, sizeof(st->hand));
+    st->mirrored = mirror;
   }
   GroupADiff(board, p, st, &adds_, &subs_);
   const size_t stride = static_cast<size_t>(l1_);
@@ -94,7 +97,7 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   const int16_t* acc_us = RefreshFrame(board, stm);
   const int16_t* acc_them = RefreshFrame(board, ~stm);
 
-  GroupBFeatures(board, &feats_b_);
+  const int n_slots = GroupBFeatures(board, &feats_b_);
   const size_t stride = static_cast<size_t>(l1_);
   for (int i = 0; i < feats_b_.n; ++i) simd::Prefetch(net_->b_w + feats_b_.idx[i] * stride);
   int16_t* acc_b = acc_b_.data();
@@ -108,33 +111,42 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   simd::PairwiseMul(acc_them, l1_, kQA, 0, act + half);
   simd::PairwiseMul(acc_b, l1_, kQA, 0, act + 2 * half);
 
+  const int stack = ValueBucket(board);
   const int n2 = 3 * half;
+  const int16_t* l2_w = net_->l2_w + static_cast<size_t>(stack) * kValueL2 * n2;
+  const int16_t* l2_b = net_->l2_b + static_cast<size_t>(stack) * kValueL2;
+  const float* l3_w = net_->l3_w + static_cast<size_t>(stack) * kValueL3 * kValueL2;
+  const float* l3_b = net_->l3_b + static_cast<size_t>(stack) * kValueL3;
+  const float* l4_w = net_->l4_w + static_cast<size_t>(stack) * 3 * kValueL3;
+  const float* l4_b = net_->l4_b + static_cast<size_t>(stack) * 3;
+
   const float inv_qa2 = 1.0f / static_cast<float>(kQA * kQA);
   const float inv_qb = 1.0f / static_cast<float>(net_->qb());
   float x[kValueL2];
   for (int j = 0; j < kValueL2; ++j) {
-    const int32_t s = simd::DotI16I16(net_->l2_w + static_cast<size_t>(j) * n2, act, n2);
-    x[j] = (static_cast<float>(s) * inv_qa2 + static_cast<float>(net_->l2_b[j])) * inv_qb;
+    const int32_t s = simd::DotI16I16(l2_w + static_cast<size_t>(j) * n2, act, n2);
+    x[j] = (static_cast<float>(s) * inv_qa2 + static_cast<float>(l2_b[j])) * inv_qb;
   }
 
   float y[kValueL3];
   for (int j = 0; j < kValueL3; ++j) {
-    float s = net_->l3_b[j];
-    const float* w = net_->l3_w + static_cast<size_t>(j) * kValueL2;
+    float s = l3_b[j];
+    const float* w = l3_w + static_cast<size_t>(j) * kValueL2;
     for (int i = 0; i < kValueL2; ++i) s += w[i] * SCReLU(x[i]);
     y[j] = s;
   }
 
   float z[3];
   for (int k = 0; k < 3; ++k) {
-    float s = net_->l4_b[k];
-    const float* w = net_->l4_w + static_cast<size_t>(k) * kValueL3;
+    float s = l4_b[k];
+    const float* w = l4_w + static_cast<size_t>(k) * kValueL3;
     for (int j = 0; j < kValueL3; ++j) s += w[j] * SCReLU(y[j]);
     z[k] = s;
   }
 
+  // Clamped PST skip covers only absolute board+hand slots [0, kNumSlots).
   int32_t pst_sum[3] = {0, 0, 0};
-  for (int i = 0; i < feats_b_.n; ++i) {
+  for (int i = 0; i < n_slots; ++i) {
     const int16_t* p = net_->pst + static_cast<size_t>(feats_b_.idx[i]) * 3;
     pst_sum[0] += p[0];
     pst_sum[1] += p[1];
