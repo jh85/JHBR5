@@ -9,6 +9,7 @@
 #include <thread>
 #include <utility>
 
+#include "mate/bns.h"
 #include "mate/shallow_mate.h"
 #include "mcts/nn_diagnostics.h"
 #include "mcts/search_repetition.h"
@@ -215,12 +216,33 @@ void Search::RejectRootMates() {
     const auto undo = root_board_.DoMove(child.move);
     const auto probe = jhbr2::shallow_mate::ProbeMateWithin(
         root_board_, config_.root_mate_depth, &limits);
+    bool opponent_mates = (probe == jhbr2::shallow_mate::ProbeResult::kMate);
+    if (probe == jhbr2::shallow_mate::ProbeResult::kNoMate &&
+        config_.root_mate_depth >= 7 &&
+        !stop_.load(std::memory_order_acquire)) {
+      const auto now = Clock::now();
+      if (now < limits.deadline) {
+        if (!root_guard_bns_) {
+          root_guard_bns_ =
+              std::make_unique<jhbr2::MateBnsSolver>(/*tt_mb=*/2, 16000);
+          root_guard_bns_->set_move_cache_mb(1);
+        }
+        const auto bns_deadline =
+            std::min(limits.deadline, now + std::chrono::milliseconds(5));
+        const Move mate_reply =
+            root_guard_bns_->search(root_board_, 16000, bns_deadline);
+        if (!mate_reply.is_null() &&
+            !jhbr2::MateBnsSolver::IsNoMate(mate_reply)) {
+          opponent_mates = true;
+        }
+      }
+    }
     root_board_.UndoMove(child.move, undo);
     if (probe == jhbr2::shallow_mate::ProbeResult::kCancelled) {
       root_guard_cancelled_ = true;
       return;
     }
-    if (probe == jhbr2::shallow_mate::ProbeResult::kNoMate) {
+    if (!opponent_mates) {
       return;
     }
     child.SetWin();

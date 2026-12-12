@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-11T04:30:07.587307+00:00",
-  "architecture": "JHBR5-FS2/MB2 (mirrored 45 king buckets, 8 phase stacks, 430 king-zone/drop-threat features, PolicyNet l1=4096 44,420 mirrored tactical/check-split buckets)",
+  "updated_utc": "2026-12-11T22:22:06.157697+00:00",
+  "architecture": "JHBR5-FS3/MB2 (mirrored 45 king buckets, 8 phase stacks, 1,132 FS3 non-king-defended king-attack/count/checker/5x5-ray/pin features + bounded BNS root-mate guard; PolicyNet FS2/MB2 l1=4096 44,420 buckets)",
   "active_best": {
-    "generation": "gen4v_gen5p",
+    "generation": "fs3v1_gen5p",
     "value_net": "nets/best/value.nn",
-    "value_source": "gen4",
-    "value_sha256": "3e81ac0d19bd1314b6264edf582c8787081cbbf97a58c4e3ebdb62abfd1f8874",
+    "value_source": "fs3_v1",
+    "value_sha256": "87cc528662e9a408933aa6da8aadf916fe2da531bbac18ad54c9afacb88152e4",
     "policy_net": "nets/best/policy.nn",
     "policy_source": "gen5",
     "policy_sha256": "7cf0dc970d52d22408ac5d9d86ccc1be81497962854e88e59094700b806d5b6b"
@@ -1490,6 +1490,126 @@
         },
         "rounds": 10,
         "pairs": 160
+      },
+      "promoted": true
+    },
+    {
+      "id": "fs3_v1",
+      "stage": "JHBR5-FS3 ValueNet (fixed non-king att_def + 3x3 atk/def counts + enemy support + checker profile + 5x5 outer ring + open rays + pinned defenders) warm-started from Gen 4 on 34.67M unbiased mix (Gen 5 31.78M + 3x 964k magnitude-balanced endgame king-attack/check/sac slice, meanQ=0.5024) + bounded BNS guard in RejectRootMates",
+      "value_net": "nets/fs3_v1/value.nn",
+      "value_sha256": "87cc528662e9a408933aa6da8aadf916fe2da531bbac18ad54c9afacb88152e4",
+      "policy_net": "nets/gen5/policy.nn",
+      "policy_sha256": "7cf0dc970d52d22408ac5d9d86ccc1be81497962854e88e59094700b806d5b6b",
+      "val_suisho_fuka": {
+        "value": {
+          "all": {
+            "n": 50000,
+            "wdl_ce": 0.69404,
+            "score_mae": 0.15771,
+            "calib_bias": 0.02404
+          },
+          "quiet": {
+            "n": 4704,
+            "wdl_ce": 0.93206,
+            "score_mae": 0.1335,
+            "calib_bias": 0.0132
+          },
+          "non_quiet": {
+            "n": 45296,
+            "wdl_ce": 0.66932,
+            "score_mae": 0.16022,
+            "calib_bias": 0.02516
+          },
+          "opening": {
+            "n": 5187,
+            "wdl_ce": 1.02728,
+            "score_mae": 0.13646,
+            "calib_bias": 0.01115
+          },
+          "middlegame": {
+            "n": 15808,
+            "wdl_ce": 0.95689,
+            "score_mae": 0.1905,
+            "calib_bias": 0.02796
+          },
+          "endgame": {
+            "n": 29005,
+            "wdl_ce": 0.49119,
+            "score_mae": 0.14364,
+            "calib_bias": 0.0242
+          }
+        }
+      },
+      "val_perturb_fuka": {
+        "value": {
+          "all": {
+            "n": 49743,
+            "wdl_ce": 0.46068,
+            "score_mae": 0.12845,
+            "calib_bias": -0.0407
+          },
+          "quiet": {
+            "n": 2200,
+            "wdl_ce": 0.62421,
+            "score_mae": 0.0969,
+            "calib_bias": -0.03335
+          },
+          "non_quiet": {
+            "n": 47543,
+            "wdl_ce": 0.45312,
+            "score_mae": 0.12991,
+            "calib_bias": -0.04104
+          },
+          "opening": {
+            "n": 6301,
+            "wdl_ce": 0.59729,
+            "score_mae": 0.10116,
+            "calib_bias": -0.03812
+          },
+          "middlegame": {
+            "n": 16744,
+            "wdl_ce": 0.55439,
+            "score_mae": 0.1542,
+            "calib_bias": -0.0514
+          },
+          "endgame": {
+            "n": 26698,
+            "wdl_ce": 0.36967,
+            "score_mae": 0.11874,
+            "calib_bias": -0.0346
+          }
+        }
+      },
+      "sprt_vs_gen4v_gen5p": {
+        "sprt": {
+          "pairs": 112,
+          "score": 0.6183,
+          "elo": 83.79,
+          "elo_ci95": [
+            37.47,
+            133.25
+          ],
+          "pentanomial": [
+            17,
+            1,
+            49,
+            2,
+            43
+          ],
+          "llr": 3.319,
+          "lower": -2.944,
+          "upper": 2.944,
+          "elo0": 0.0,
+          "elo1": 25.0,
+          "result": "H1",
+          "wdl_b": [
+            137,
+            3,
+            84
+          ]
+        },
+        "rounds": 7,
+        "pairs": 112
       },
       "promoted": true
     }

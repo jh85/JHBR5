@@ -23,7 +23,7 @@ VALUE_STACKS = 8
 PAIRS_PER_OWNER = 8228
 THREAT_CLASSES = 16
 KING_ZONE_OFF = NUM_SLOTS + 2 * PAIRS_PER_OWNER * THREAT_CLASSES
-KING_ZONE_INPUTS = 128 + 18 + 4 + 224 + 56
+KING_ZONE_INPUTS = 192 + 256 + 24 + 18 + 4 + 224 + 224 + 56 + 96 + 32 + 6
 GROUP_A = KING_BUCKETS * NUM_SLOTS
 GROUP_B = KING_ZONE_OFF + KING_ZONE_INPUTS
 
@@ -45,6 +45,11 @@ NUM_BUCKETS = BOARD_CTX_BUCKETS + 6 * DROP_BUCKETS
 SEE_THRESHOLD = -90
 CLS = {0: 7, 1: 0, 2: 1, 3: 2, 4: 3, 5: 5, 6: 6, 7: 4, 8: 4, 9: 4, 10: 4, 11: 4, 12: 5, 13: 6}
 RING_DIRS = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+OUTER_DIRS = [
+    (-2, -2), (-1, -2), (0, -2), (1, -2), (2, -2),
+    (-2, -1), (2, -1), (-2, 0), (2, 0), (-2, 1), (2, 1),
+    (-2, 2), (-1, 2), (0, 2), (1, 2), (2, 2),
+]
 
 
 def tid(idx):
@@ -194,7 +199,7 @@ def fnv1a(h, data):
 
 def feature_set_id():
     h = 2166136261
-    h = fnv1a(h, b"JHBR5-FS2")
+    h = fnv1a(h, b"JHBR5-FS3")
     for v in (KING_BUCKETS, VALUE_STACKS, NUM_SLOTS, GROUP_A, GROUP_B,
               KING_ZONE_INPUTS, POLICY_INPUTS, THREAT_CLASSES):
         h = fnv1a(h, struct.pack("<i", v))
@@ -240,19 +245,63 @@ class Pos:
             if idx == 8:
                 self.king[c] = s
 
-    def attacked_by(self, color):
+    def attacked_by(self, color, include_king=True):
         out = set()
         for s, (c, idx) in self.board.items():
-            if c == color:
+            if c == color and (include_king or idx != 8):
                 out |= attacks(idx, c, s, self.occ)
         return out
 
-    def attackers_to(self, target_sq, color):
+    def attackers_to(self, target_sq, color, include_king=True):
         out = set()
         for s, (c, idx) in self.board.items():
-            if c == color and target_sq in attacks(idx, c, s, self.occ):
+            if c == color and (include_king or idx != 8) and target_sq in attacks(idx, c, s, self.occ):
                 out.add(s)
         return out
+
+    def pinned_own_count(self, kc):
+        if kc not in self.king:
+            return 0
+        ksq = self.king[kc]
+        kf, kr = divmod(ksq, 9)
+        enemy = 1 - kc
+        pinned = set()
+        # Orth (rook=6, dragon=14) and lance (2)
+        for df, dr in ORTH:
+            first_sq = None
+            f, r = kf + df, kr + dr
+            while 0 <= f < 9 and 0 <= r < 9:
+                sq = sq_of(f, r)
+                if sq in self.board:
+                    c, idx = self.board[sq]
+                    if first_sq is None:
+                        first_sq = (sq, c)
+                    else:
+                        if c == enemy:
+                            is_rook = idx in (6, 14)
+                            is_lance = (idx == 2 and df == 0 and ((enemy == BLACK and dr == 1) or (enemy == WHITE and dr == -1)))
+                            if (is_rook or is_lance) and first_sq[1] == kc:
+                                pinned.add(first_sq[0])
+                        break
+                f += df
+                r += dr
+        # Diag (bishop=5, horse=13)
+        for df, dr in DIAG:
+            first_sq = None
+            f, r = kf + df, kr + dr
+            while 0 <= f < 9 and 0 <= r < 9:
+                sq = sq_of(f, r)
+                if sq in self.board:
+                    c, idx = self.board[sq]
+                    if first_sq is None:
+                        first_sq = (sq, c)
+                    else:
+                        if c == enemy and idx in (5, 13) and first_sq[1] == kc:
+                            pinned.add(first_sq[0])
+                        break
+                f += df
+                r += dr
+        return len(pinned)
 
 
 def slot(owner, t, fsq):
@@ -270,6 +319,19 @@ def ring_state(pos, kc, rsq, att_enemy, att_def):
             return 2 if rsq in att_enemy else 1
         return 3
     return 4 + (2 if rsq in att_enemy else 0) + (1 if rsq in att_def else 0)
+
+
+def ring_state_fs3(pos, kc, rsq, att_enemy, att_def_nk):
+    if rsq in pos.board:
+        c, _ = pos.board[rsq]
+        ae = rsq in att_enemy
+        ad = rsq in att_def_nk
+        if c == kc:
+            if not ae:
+                return 1
+            return 2 if ad else 3
+        return 4 + (2 if ae else 0) + (0 if ad else 1)
+    return 8 + (2 if rsq in att_enemy else 0) + (1 if rsq in att_def_nk else 0)
 
 
 def best_check_drop_state(chk_sq, att_enemy, att_def):
@@ -318,6 +380,8 @@ def group_b(pos):
             out.append(NUM_SLOTS + ((owner * PAIRS_PER_OWNER + pair) * THREAT_CLASSES + cls))
 
     att_by = {BLACK: pos.attacked_by(BLACK), WHITE: pos.attacked_by(WHITE)}
+    att_nk = {BLACK: pos.attacked_by(BLACK, include_king=False),
+              WHITE: pos.attacked_by(WHITE, include_king=False)}
     all_sq = set(range(81))
     empty_sq = all_sq - pos.occ
     for ko in (0, 1):
@@ -327,37 +391,73 @@ def group_b(pos):
             continue
         ksq = pos.king[kc]
         att_enemy = att_by[atk]
-        att_def = att_by[kc]
+        att_def_nk = att_nk[kc]
         own_k = frame_sq(kc, ksq)
         kf, kr = divmod(own_k, 9)
         esc = 0
+        surplus = 0
+        ring_set = set()
         for d, (df, dr) in enumerate(RING_DIRS):
             nf, nr = kf + df, kr + dr
             if 0 <= nf < 9 and 0 <= nr < 9:
                 fsq = sq_of(nf, nr)
                 rsq = fsq if kc == BLACK else 80 - fsq
-                st = ring_state(pos, kc, rsq, att_enemy, att_def)
+                ring_set.add(rsq)
+                st = ring_state_fs3(pos, kc, rsq, att_enemy, att_def_nk)
                 if not (rsq in pos.board and pos.board[rsq][0] == kc) and rsq not in att_enemy:
                     esc += 1
-                if st >= 6:
-                    undef = 1 if st == 6 else 0
+                ac_raw = len(pos.attackers_to(rsq, atk, include_king=True))
+                dc_raw = len(pos.attackers_to(rsq, kc, include_king=False))
+                out.append(KING_ZONE_OFF + 192 + ((ko * 8 + d) * 16 + min(ac_raw, 3) * 4 + min(dc_raw, 3)))
+                if ac_raw > dc_raw:
+                    surplus += ac_raw - dc_raw
+                if st >= 10:
+                    undef = 1 if st == 10 else 0
                     for h in range(7):
                         if pos.hand[atk][h] > 0:
-                            out.append(KING_ZONE_OFF + 150 + (((ko * 7 + h) * 8 + d) * 2 + undef))
+                            out.append(KING_ZONE_OFF + 718 + (((ko * 7 + h) * 8 + d) * 2 + undef))
             else:
                 st = 0
-            out.append(KING_ZONE_OFF + (ko * 8 + d) * 8 + st)
-        out.append(KING_ZONE_OFF + 128 + ko * 9 + esc)
+            out.append(KING_ZONE_OFF + (ko * 8 + d) * 12 + st)
+        out.append(KING_ZONE_OFF + 448 + ko * 12 + min(surplus, 11))
+        out.append(KING_ZONE_OFF + 472 + ko * 9 + esc)
         checkers = pos.attackers_to(ksq, atk)
         if checkers:
-            out.append(KING_ZONE_OFF + 146 + ko * 2 + (1 if len(checkers) > 1 else 0))
+            out.append(KING_ZONE_OFF + 490 + ko * 2 + (1 if len(checkers) > 1 else 0))
+            seen_prof = set()
+            for csq in checkers:
+                ctid = tid(pos.board[csq][1])
+                adj = 1 if csq in ring_set else 0
+                edef = 1 if csq in att_enemy else 0
+                nkcap = 1 if csq in att_def_nk else 0
+                idx_p = KING_ZONE_OFF + 494 + ((ko * 14 + ctid) * 8 + adj * 4 + edef * 2 + nkcap)
+                if idx_p not in seen_prof:
+                    seen_prof.add(idx_p)
+                    out.append(idx_p)
         for h in range(7):
             if pos.hand[atk][h] == 0:
                 continue
             chk_sq = attacks(h + 1, kc, ksq, pos.occ) & empty_sq
             if chk_sq:
-                best = best_check_drop_state(chk_sq, att_enemy, att_def)
-                out.append(KING_ZONE_OFF + 374 + (ko * 7 + h) * 4 + best)
+                best = best_check_drop_state(chk_sq, att_enemy, att_def_nk)
+                out.append(KING_ZONE_OFF + 942 + (ko * 7 + h) * 4 + best)
+        for o, (df, dr) in enumerate(OUTER_DIRS):
+            nf, nr = kf + df, kr + dr
+            if 0 <= nf < 9 and 0 <= nr < 9:
+                fsq = sq_of(nf, nr)
+                osq = fsq if kc == BLACK else 80 - fsq
+                if osq in pos.board:
+                    if pos.board[osq][0] == atk:
+                        out.append(KING_ZONE_OFF + 998 + (ko * 16 + o) * 3 + 0)
+                    elif osq in att_enemy:
+                        out.append(KING_ZONE_OFF + 998 + (ko * 16 + o) * 3 + 2)
+                elif osq in att_enemy:
+                    out.append(KING_ZONE_OFF + 998 + (ko * 16 + o) * 3 + 1)
+        rook_open = min(len(attacks(6, BLACK, ksq, pos.occ) & empty_sq), 7)
+        bishop_open = min(len(attacks(5, BLACK, ksq, pos.occ) & empty_sq), 7)
+        out.append(KING_ZONE_OFF + 1094 + (ko * 2 + 0) * 8 + rook_open)
+        out.append(KING_ZONE_OFF + 1094 + (ko * 2 + 1) * 8 + bishop_open)
+        out.append(KING_ZONE_OFF + 1126 + ko * 3 + min(pos.pinned_own_count(kc), 2))
     return sorted(out)
 
 

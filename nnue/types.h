@@ -87,22 +87,30 @@ constexpr int KPrelIndex(int group_a_index) {
 }
 
 // Group B: absolute slots (stm frame) + attacker->target threat pairs +
-// Shogi king-zone / drop-threat features.
+// Shogi king-zone / attack-map / drop-threat features (JHBR5-FS3).
 constexpr int kPairsPerOwner = 8228;    // verified at Init()
 constexpr int kThreatClasses = 16;      // target owner (2) x type class (8)
 constexpr int kThreatInputs = 2 * kPairsPerOwner * kThreatClasses;  // 263,296
 constexpr int kKingZoneOff = kNumSlots + kThreatInputs;             // 265,640
-constexpr int kKingRingStates = 8;      // off-board, own safe/att, enemy, empty x (att,def)
-constexpr int kKingZoneRingInputs = 2 * 8 * kKingRingStates;        // 128
+constexpr int kKingRingStates = 12;     // off-board, own x 3, enemy x 4, empty x 4
+constexpr int kKingZoneRingInputs = 2 * 8 * kKingRingStates;        // 192
+constexpr int kKingZoneCountInputs = 2 * 8 * 16;                    // 256 (atk 0..3 x nonking_def 0..3)
+constexpr int kKingZoneSurplusInputs = 2 * 12;                      // 24  (sum max(0, atk - def) 0..11)
 constexpr int kKingZoneEscapeInputs = 2 * 9;                        // 18
 constexpr int kKingZoneCheckInputs = 2 * 2;                         // 4
+constexpr int kKingZoneCheckerProfInputs = 2 * kTypeIds * 8;        // 224 (tid x adj x enemy_def x nonking_cap)
 constexpr int kKingZoneDropRingInputs = 2 * kHandKinds * 8 * 2;     // 224
 constexpr int kKingZoneCheckDropInputs = 2 * kHandKinds * 4;        // 56
+constexpr int kKingZoneOuterRingInputs = 2 * 16 * 3;                // 96  (5x5 outer ring: enemy / att_empty / att_own)
+constexpr int kKingZoneOpenRayInputs = 2 * 2 * 8;                   // 32  (open rook/bishop ray empty counts 0..7)
+constexpr int kKingZonePinnedInputs = 2 * 3;                        // 6   (pinned own defenders 0, 1, 2+)
 constexpr int kKingZoneInputs =
-    kKingZoneRingInputs + kKingZoneEscapeInputs + kKingZoneCheckInputs +
-    kKingZoneDropRingInputs + kKingZoneCheckDropInputs;             // 430
-constexpr int kGroupBInputs = kKingZoneOff + kKingZoneInputs;       // 266,070
-constexpr int kMaxActiveB = 640;        // 38 slots + threat pairs + king-zone/drop threats
+    kKingZoneRingInputs + kKingZoneCountInputs + kKingZoneSurplusInputs +
+    kKingZoneEscapeInputs + kKingZoneCheckInputs + kKingZoneCheckerProfInputs +
+    kKingZoneDropRingInputs + kKingZoneCheckDropInputs +
+    kKingZoneOuterRingInputs + kKingZoneOpenRayInputs + kKingZonePinnedInputs;  // 1132
+constexpr int kGroupBInputs = kKingZoneOff + kKingZoneInputs;       // 266,772
+constexpr int kMaxActiveB = 768;        // 38 slots + threat pairs + FS3 king-attack features
 
 // Threat target class: P 0, L 1, N 2, S 3, gold-like 4, bishop-like 5,
 // rook-like 6, king 7.
@@ -142,8 +150,9 @@ constexpr int kPolicyOppKingLocalOff =
 constexpr int kPolicyCheckOff =
     kPolicyOppKingLocalOff + kPolicyKingLocalSize;                       // 10548
 constexpr int kPolicyCheckSize = 3 + kTypeIds * 2;                       // 31
+constexpr int kPolicyRingInputs = 2 * 8 * 8;                             // 128 (unchanged FS2 policy ring)
 constexpr int kPolicyRingOff = kPolicyCheckOff + kPolicyCheckSize;       // 10579
-constexpr int kPolicyCheckDropOff = kPolicyRingOff + kKingZoneRingInputs;// 10707
+constexpr int kPolicyCheckDropOff = kPolicyRingOff + kPolicyRingInputs;  // 10707
 constexpr int kPolicyDropRingOff =
     kPolicyCheckDropOff + kKingZoneCheckDropInputs;                      // 10763
 constexpr int kPolicyDropRingSize = kHandKinds * 8;                      // 56
@@ -231,6 +240,7 @@ void Init();
 
 // Identifiers of the compiled mappings, stored in weight-file headers.
 uint32_t FeatureSetId();
+uint32_t PolicyFeatureSetId();
 uint32_t BucketTableId(bool see_doubling);
 
 }  // namespace jhbr5::nnue

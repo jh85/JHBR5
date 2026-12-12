@@ -24,6 +24,10 @@
 #include "nnue/evaluator.h"
 #include "usi/time_manager.h"
 
+namespace jhbr2 {
+class MateBnsSolver;
+}  // namespace jhbr2
+
 namespace dlshogi_mcts {
 
 struct SearchInfo {
@@ -186,6 +190,7 @@ class Search {
   std::atomic<int> last_time_check_ms_{-1000000};
   std::atomic<bool> time_check_busy_{false};
   bool root_guard_cancelled_ = false;
+  std::unique_ptr<jhbr2::MateBnsSolver> root_guard_bns_;
   mutable std::mutex info_mutex_;
   int last_info_ms_ = 0;
 };
