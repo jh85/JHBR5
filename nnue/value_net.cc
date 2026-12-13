@@ -15,7 +15,8 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
     *err = path + ": not a value network";
     return false;
   }
-  if (h.feature_set_id != FeatureSetId()) {
+  if (h.feature_set_id != FeatureSetId() &&
+      h.feature_set_id != ValueFeatureSetId()) {
     *err = path + ": feature set id mismatch (net was trained for a different mapping)";
     return false;
   }
@@ -122,25 +123,26 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
 
   const float inv_qa2 = 1.0f / static_cast<float>(kQA * kQA);
   const float inv_qb = 1.0f / static_cast<float>(net_->qb());
-  float x[kValueL2];
+  float sx[kValueL2];
   for (int j = 0; j < kValueL2; ++j) {
     const int32_t s = simd::DotI16I16(l2_w + static_cast<size_t>(j) * n2, act, n2);
-    x[j] = (static_cast<float>(s) * inv_qa2 + static_cast<float>(l2_b[j])) * inv_qb;
+    const float x = (static_cast<float>(s) * inv_qa2 + static_cast<float>(l2_b[j])) * inv_qb;
+    sx[j] = SCReLU(x);
   }
 
-  float y[kValueL3];
+  float sy[kValueL3];
   for (int j = 0; j < kValueL3; ++j) {
     float s = l3_b[j];
     const float* w = l3_w + static_cast<size_t>(j) * kValueL2;
-    for (int i = 0; i < kValueL2; ++i) s += w[i] * SCReLU(x[i]);
-    y[j] = s;
+    for (int i = 0; i < kValueL2; ++i) s += w[i] * sx[i];
+    sy[j] = SCReLU(s);
   }
 
   float z[3];
   for (int k = 0; k < 3; ++k) {
     float s = l4_b[k];
     const float* w = l4_w + static_cast<size_t>(k) * kValueL3;
-    for (int j = 0; j < kValueL3; ++j) s += w[j] * SCReLU(y[j]);
+    for (int j = 0; j < kValueL3; ++j) s += w[j] * sy[j];
     z[k] = s;
   }
 

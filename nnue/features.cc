@@ -18,6 +18,7 @@ namespace {
 PairTables g_pairs;
 Bitboard g_below_mask[81];
 uint32_t g_feature_set_id = 0;
+uint32_t g_value_feature_set_id = 0;
 uint32_t g_policy_feature_set_id = 0;
 uint32_t g_bucket_table_id[2] = {0, 0};
 bool g_initialized = false;
@@ -152,7 +153,23 @@ void Init() {
   h = Fnv1a(h, g_pairs.off, sizeof(g_pairs.off));
   g_feature_set_id = h;
 
-  // Legacy FS2 policy feature-set id so existing Gen 5 PolicyNets remain loadable.
+  // FS3-V1 ValueNet feature-set id (trained when kPolicyInputs was 10819) so
+  // existing FS3 ValueNets stay seamlessly loadable alongside Policy FS3/MB3.
+  uint32_t hv = 2166136261u;
+  constexpr int kFs2PolicyInputs = 10819;
+  hv = Fnv1a(hv, "JHBR5-FS3", 9);
+  hv = FnvInt(hv, kKingBuckets);
+  hv = FnvInt(hv, kValueStacks);
+  hv = FnvInt(hv, kNumSlots);
+  hv = FnvInt(hv, kGroupAInputs);
+  hv = FnvInt(hv, kGroupBInputs);
+  hv = FnvInt(hv, kKingZoneInputs);
+  hv = FnvInt(hv, kFs2PolicyInputs);
+  hv = FnvInt(hv, kThreatClasses);
+  hv = Fnv1a(hv, g_pairs.off, sizeof(g_pairs.off));
+  g_value_feature_set_id = hv;
+
+  // Legacy FS2 policy feature-set id.
   uint32_t hp = 2166136261u;
   constexpr int kFs2KingZoneInputs = 430;
   constexpr int kFs2GroupBInputs = kKingZoneOff + kFs2KingZoneInputs;
@@ -163,14 +180,14 @@ void Init() {
   hp = FnvInt(hp, kGroupAInputs);
   hp = FnvInt(hp, kFs2GroupBInputs);
   hp = FnvInt(hp, kFs2KingZoneInputs);
-  hp = FnvInt(hp, kPolicyInputs);
+  hp = FnvInt(hp, kFs2PolicyInputs);
   hp = FnvInt(hp, kThreatClasses);
   hp = Fnv1a(hp, g_pairs.off, sizeof(g_pairs.off));
   g_policy_feature_set_id = hp;
 
   for (int see = 0; see < 2; ++see) {
     uint32_t b = 2166136261u;
-    b = Fnv1a(b, "JHBR5-MB2", 9);
+    b = Fnv1a(b, "JHBR5-MB3", 9);
     b = FnvInt(b, kBaseBuckets);
     b = FnvInt(b, kNumBuckets);
     b = FnvInt(b, see);
@@ -184,6 +201,11 @@ void Init() {
 uint32_t FeatureSetId() {
   assert(g_initialized);
   return g_feature_set_id;
+}
+
+uint32_t ValueFeatureSetId() {
+  assert(g_initialized);
+  return g_value_feature_set_id;
 }
 
 uint32_t PolicyFeatureSetId() {
@@ -571,8 +593,6 @@ void PolicyFeatures(const ShogiBoard& board,
   const bool mirror = PolicyMirror(board);
   const Bitboard occ = board.occupied();
   const Bitboard empty_bb = ~occ;
-  const Bitboard attacked = AttackedSquares(board, ~stm);
-  const Bitboard defended = AttackedSquares(board, stm);
 
   const Square own_ksq = board.king_square(stm);
   const Square opp_ksq = board.king_square(~stm);
@@ -582,6 +602,74 @@ void PolicyFeatures(const ShogiBoard& board,
   const int own_kr = own_km >= 0 ? own_km % 9 : -10;
   const int opp_kf = opp_km >= 0 ? opp_km / 9 : -10;
   const int opp_kr = opp_km >= 0 ? opp_km % 9 : -10;
+
+  // Precompute mirrored 3x3 ring maps for both kings so we collect full +
+  // non-king attack maps and exact ring counts in one single pass over pieces.
+  const Color king_color[2] = {stm, ~stm};
+  const Square king_sq[2] = {own_ksq, opp_ksq};
+  const int king_km[2] = {own_km, opp_km};
+  Bitboard ring_bb[2] = {Bitboard::Zero(), Bitboard::Zero()};
+  int8_t ring_dir[2][81];
+  Square ring_sq[2][8];
+  bool ring_valid[2][8] = {};
+  for (int ko = 0; ko < 2; ++ko) {
+    for (int s = 0; s < 81; ++s) ring_dir[ko][s] = -1;
+    if (!king_sq[ko].IsValid()) continue;
+    const int kf = king_km[ko] / 9;
+    const int kr = king_km[ko] % 9;
+    const int dr_sign = (ko == 0) ? 1 : -1;
+    for (int d = 0; d < 8; ++d) {
+      const int nf = kf + kRingDf[d];
+      const int nr = kr + kRingDr[d] * dr_sign;
+      if (nf >= 0 && nf < 9 && nr >= 0 && nr < 9) {
+        const int mf = nf * 9 + nr;
+        const int fsq = mirror ? MirrorSq(mf) : mf;
+        const Square rsq = Square::FromIdx(
+            static_cast<uint8_t>(stm == BLACK ? fsq : 80 - fsq));
+        ring_valid[ko][d] = true;
+        ring_sq[ko][d] = rsq;
+        ring_bb[ko].Set(rsq);
+        ring_dir[ko][rsq.as_idx()] = static_cast<int8_t>(d);
+      }
+    }
+  }
+
+  Bitboard att_full[2] = {Bitboard::Zero(), Bitboard::Zero()};
+  Bitboard att_nk[2] = {Bitboard::Zero(), Bitboard::Zero()};
+  uint8_t atk_cnt[2][8] = {};
+  uint8_t def_cnt[2][8] = {};
+  for (Color c : {BLACK, WHITE}) {
+    Bitboard u = Bitboard::Zero();
+    Bitboard unk = Bitboard::Zero();
+    for (int tid = 0; tid < kTypeIds; ++tid) {
+      const PieceType pt = TypeFromId(tid);
+      Bitboard bb = board.pieces(c, pt);
+      while (bb.Any()) {
+        const Square from = bb.Pop();
+        const Bitboard fa = board.PieceAttacks(pt, c, from, occ);
+        u |= fa;
+        if (tid != 0) unk |= fa;
+        for (int ko = 0; ko < 2; ++ko) {
+          Bitboard hit = fa & ring_bb[ko];
+          if (hit.Empty()) continue;
+          const bool is_def = (c == king_color[ko]);
+          if (is_def && tid == 0) continue;
+          while (hit.Any()) {
+            const int d = ring_dir[ko][hit.Pop().as_idx()];
+            if (is_def) {
+              ++def_cnt[ko][d];
+            } else {
+              ++atk_cnt[ko][d];
+            }
+          }
+        }
+      }
+    }
+    att_full[c] = u;
+    att_nk[c] = unk;
+  }
+  const Bitboard& attacked = att_full[~stm];
+  const Bitboard& defended = att_full[stm];
 
   // 1. Mirrored board piece-square x attack/defense + 5x5 local king contexts.
   for (Color c : {BLACK, WHITE}) {
@@ -644,16 +732,15 @@ void PolicyFeatures(const ShogiBoard& board,
     out->Push(kPolicyCheckOff + 0);
   }
 
-  // 3. Both king-ring statuses + checking-drop availability + our hand x
-  //    attacked empty enemy-king-ring drop squares (all in mirrored stm frame).
+  // 3. FS3 king-attack context for both kings (non-king defended, mirrored stm frame).
   for (int ko = 0; ko < 2; ++ko) {
-    const Color kc = ko == 0 ? stm : ~stm;
+    const Color kc = king_color[ko];
     const Color atk = ~kc;
-    const Square ksq = (ko == 0) ? own_ksq : opp_ksq;
+    const Square ksq = king_sq[ko];
     if (!ksq.IsValid()) continue;
 
-    const Bitboard& att_enemy = (ko == 0) ? attacked : defended;
-    const Bitboard& att_def = (ko == 0) ? defended : attacked;
+    const Bitboard& att_enemy = att_full[atk];
+    const Bitboard& att_def_nk = att_nk[kc];
     const lczero::Hand atk_hand = board.hand(atk);
     uint8_t has_hand[kHandKinds];
     bool any_hand = false;
@@ -662,28 +749,29 @@ void PolicyFeatures(const ShogiBoard& board,
       any_hand |= (has_hand[h] != 0);
     }
 
-    const int mksq = (ko == 0) ? own_km : opp_km;
-    const int kf = mksq / 9;
-    const int kr = mksq % 9;
+    const int kf = king_km[ko] / 9;
+    const int kr = king_km[ko] % 9;
     const int dr_sign = (ko == 0) ? 1 : -1;
 
     for (int d = 0; d < 8; ++d) {
-      const int nf = kf + kRingDf[d];
-      const int nr = kr + kRingDr[d] * dr_sign;
       int state = 0;
-      if (nf >= 0 && nf < 9 && nr >= 0 && nr < 9) {
-        const int mf = nf * 9 + nr;
-        const int fsq = mirror ? MirrorSq(mf) : mf;
-        const Square rsq = Square::FromIdx(
-            static_cast<uint8_t>(stm == BLACK ? fsq : 80 - fsq));
-        state = RingSquareState(board, kc, rsq, att_enemy, att_def);
-        if (ko == 1 && any_hand && state >= 6) {
+      if (ring_valid[ko][d]) {
+        const Square rsq = ring_sq[ko][d];
+        state = RingSquareStateFS3(board, kc, rsq, att_enemy, att_def_nk);
+        const int ac = std::min<int>(atk_cnt[ko][d], 3);
+        const int dc = std::min<int>(def_cnt[ko][d], 3);
+        out->Push(kPolicyCountOff + ((ko * 8 + d) * 16 + ac * 4 + dc));
+        if (any_hand && state >= 10) {
+          const int undef = (state == 10) ? 1 : 0;
           for (int h = 0; h < kHandKinds; ++h) {
-            if (has_hand[h]) out->Push(kPolicyDropRingOff + h * 8 + d);
+            if (has_hand[h]) {
+              out->Push(kPolicyDropRingOff +
+                        (((ko * kHandKinds + h) * 8 + d) * 2 + undef));
+            }
           }
         }
       }
-      out->Push(kPolicyRingOff + (ko * 8 + d) * 8 + state);
+      out->Push(kPolicyRingOff + (ko * 8 + d) * kKingRingStates + state);
     }
 
     if (any_hand) {
@@ -691,11 +779,42 @@ void PolicyFeatures(const ShogiBoard& board,
         if (!has_hand[h]) continue;
         const Bitboard chk_sq = board.PieceAttacks(HandKindType(h), kc, ksq, occ) & empty_bb;
         if (chk_sq.Any()) {
-          const int best = BestCheckDropState(chk_sq, att_enemy, att_def);
+          const int best = BestCheckDropState(chk_sq, att_enemy, att_def_nk);
           out->Push(kPolicyCheckDropOff + (ko * kHandKinds + h) * 4 + best);
         }
       }
     }
+
+    for (int o = 0; o < 16; ++o) {
+      const int nf = kf + kOuterDf[o];
+      const int nr = kr + kOuterDr[o] * dr_sign;
+      if (nf < 0 || nf >= 9 || nr < 0 || nr >= 9) continue;
+      const int mf = nf * 9 + nr;
+      const int fsq = mirror ? MirrorSq(mf) : mf;
+      const Square osq = Square::FromIdx(
+          static_cast<uint8_t>(stm == BLACK ? fsq : 80 - fsq));
+      const Piece pc = board.piece_on(osq);
+      if (!pc.IsNone()) {
+        if (pc.GetColor() == atk) {
+          out->Push(kPolicyOuterRingOff + (ko * 16 + o) * 3 + 0);
+        } else if (att_enemy.Test(osq)) {
+          out->Push(kPolicyOuterRingOff + (ko * 16 + o) * 3 + 2);
+        }
+      } else if (att_enemy.Test(osq)) {
+        out->Push(kPolicyOuterRingOff + (ko * 16 + o) * 3 + 1);
+      }
+    }
+
+    const int rook_open = std::min(
+        (RookEffect(ksq, occ) & empty_bb).PopCount(), 7);
+    const int bishop_open = std::min(
+        (BishopEffect(ksq, occ) & empty_bb).PopCount(), 7);
+    out->Push(kPolicyOpenRayOff + (ko * 2 + 0) * 8 + rook_open);
+    out->Push(kPolicyOpenRayOff + (ko * 2 + 1) * 8 + bishop_open);
+
+    const int pinned_cnt = std::min(
+        (board.ComputeBlockersForKing(kc) & board.pieces(kc)).PopCount(), 2);
+    out->Push(kPolicyPinnedOff + ko * 3 + pinned_cnt);
   }
 
   assert(out->n <= kMaxActivePolicy);

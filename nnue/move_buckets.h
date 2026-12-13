@@ -29,6 +29,8 @@ struct MoveBucketContext {
   Square own_king = lczero::Square::FromIdx(81);
   lczero::Bitboard occ = lczero::Bitboard::Zero();
   lczero::Bitboard enemy_king_ring = lczero::Bitboard::Zero();
+  lczero::Bitboard enemy_king_outer = lczero::Bitboard::Zero();
+  lczero::Bitboard enemy_drop_targets = lczero::Bitboard::Zero();
   lczero::Bitboard own_king_ring = lczero::Bitboard::Zero();
   lczero::Bitboard dc_blockers = lczero::Bitboard::Zero();
   // Squares from which a piece of type `pt.idx` directly checks `enemy_king`

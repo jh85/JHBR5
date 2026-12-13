@@ -131,15 +131,19 @@ constexpr int ThreatClass(int tid) {
 }
 
 // ---------------------------------------------------------------------------
-// Policy net inputs (horizontally-mirrored stm frame):
+// Policy net inputs (FS3, horizontally-mirrored stm frame):
 //   [0, 9072)        board piece-square x {plain, att_them, def_us, both}
 //   [9072, 9148)     hand slots (76)
 //   [9148, 9848)     own-king 5x5 local piece offsets (2 * 14 * 25 = 700)
 //   [9848, 10548)    enemy-king 5x5 local piece offsets (2 * 14 * 25 = 700)
 //   [10548, 10579)   own check count (3) + checker (tid x adj/slide = 28)
-//   [10579, 10707)   both king-ring statuses (2 * 8 * 8 = 128)
-//   [10707, 10763)   checking-drop availability (2 * 7 * 4 = 56)
-//   [10763, 10819)   our hand x attacked empty enemy-king-ring square (7 * 8 = 56)
+//   [10579, 10771)   both king-ring FS3 non-king-defended statuses (2 * 8 * 12 = 192)
+//   [10771, 11027)   both king-ring (atk 0..3 x nonking_def 0..3) (2 * 8 * 16 = 256)
+//   [11027, 11083)   checking-drop availability, non-king defended (2 * 7 * 4 = 56)
+//   [11083, 11307)   both kings' ring drop threats, undef/def (2 * 7 * 8 * 2 = 224)
+//   [11307, 11403)   both kings' 5x5 outer-ring pressure (2 * 16 * 3 = 96)
+//   [11403, 11435)   both kings' open rook/bishop corridors (2 * 2 * 8 = 32)
+//   [11435, 11441)   both kings' pinned own defenders (2 * 3 = 6)
 // ---------------------------------------------------------------------------
 constexpr int kPolicyBoardInputs = kBoardSlots * 4;                      // 9072
 constexpr int kPolicyHandOff = kPolicyBoardInputs;                       // 9072
@@ -150,23 +154,30 @@ constexpr int kPolicyOppKingLocalOff =
 constexpr int kPolicyCheckOff =
     kPolicyOppKingLocalOff + kPolicyKingLocalSize;                       // 10548
 constexpr int kPolicyCheckSize = 3 + kTypeIds * 2;                       // 31
-constexpr int kPolicyRingInputs = 2 * 8 * 8;                             // 128 (unchanged FS2 policy ring)
 constexpr int kPolicyRingOff = kPolicyCheckOff + kPolicyCheckSize;       // 10579
-constexpr int kPolicyCheckDropOff = kPolicyRingOff + kPolicyRingInputs;  // 10707
+constexpr int kPolicyCountOff = kPolicyRingOff + kKingZoneRingInputs;    // 10771
+constexpr int kPolicyCheckDropOff =
+    kPolicyCountOff + kKingZoneCountInputs;                              // 11027
 constexpr int kPolicyDropRingOff =
-    kPolicyCheckDropOff + kKingZoneCheckDropInputs;                      // 10763
-constexpr int kPolicyDropRingSize = kHandKinds * 8;                      // 56
-constexpr int kPolicyInputs = kPolicyDropRingOff + kPolicyDropRingSize;  // 10819
-constexpr int kMaxActivePolicy = 256;
+    kPolicyCheckDropOff + kKingZoneCheckDropInputs;                      // 11083
+constexpr int kPolicyOuterRingOff =
+    kPolicyDropRingOff + kKingZoneDropRingInputs;                        // 11307
+constexpr int kPolicyOpenRayOff =
+    kPolicyOuterRingOff + kKingZoneOuterRingInputs;                      // 11403
+constexpr int kPolicyPinnedOff =
+    kPolicyOpenRayOff + kKingZoneOpenRayInputs;                          // 11435
+constexpr int kPolicyInputs = kPolicyPinnedOff + kKingZonePinnedInputs;  // 11441
+constexpr int kMaxActivePolicy = 384;
 
 // ---------------------------------------------------------------------------
-// Move buckets (horizontally-mirrored stm frame), see move_buckets.cc.
+// Move buckets (MB3, horizontally-mirrored stm frame), see move_buckets.cc.
 //   Base buckets: plain (8115) + promo (1397) + drop (531) = 10043
 //   Context-enriched buckets (before SEE doubling):
 //     board (plain + promo = 9512) x {non-check, check}                 = 19024
-//     drop  (531) x {normal, enemy_king_ring, own_king_ring} x {nc, ck} = 3186
-//     total kNumBuckets                                                 = 22210
-//   With SEE doubling: kNumBucketsSee = 2 * kNumBuckets                 = 44420
+//     drop  (531) x {normal, enemy_ring, enemy_outer5x5,
+//                    attacks_enemy_ring_or_major, own_ring} x {nc, ck}  = 5310
+//     total kNumBuckets                                                 = 24334
+//   With SEE doubling: kNumBucketsSee = 2 * kNumBuckets                 = 48668
 // ---------------------------------------------------------------------------
 constexpr int kPlainBuckets = 8115;
 constexpr int kPromoBuckets = 1397;
@@ -174,10 +185,10 @@ constexpr int kBoardBaseBuckets = kPlainBuckets + kPromoBuckets;         // 9,51
 constexpr int kDropBuckets = 531;
 constexpr int kBaseBuckets = kBoardBaseBuckets + kDropBuckets;           // 10,043
 constexpr int kBoardContextBuckets = 2 * kBoardBaseBuckets;              // 19,024
-constexpr int kDropContexts = 6;                                         // 3 zones x 2 check
-constexpr int kDropContextBuckets = kDropContexts * kDropBuckets;        // 3,186
-constexpr int kNumBuckets = kBoardContextBuckets + kDropContextBuckets;  // 22,210
-constexpr int kNumBucketsSee = 2 * kNumBuckets;                          // 44,420
+constexpr int kDropContexts = 10;                                        // 5 zones x 2 check
+constexpr int kDropContextBuckets = kDropContexts * kDropBuckets;        // 5,310
+constexpr int kNumBuckets = kBoardContextBuckets + kDropContextBuckets;  // 24,334
+constexpr int kNumBucketsSee = 2 * kNumBuckets;                          // 48,668
 constexpr int kSeeThreshold = -90;
 
 // Map any policy output row index (with or without SEE doubling) back to its
@@ -199,8 +210,8 @@ constexpr int kPolicyFactor = 32;
 constexpr int kPolicyQB = 128;    // policy readout weight scale
 constexpr int kQPst = 256;        // PST skip weight scale
 constexpr int kValueStacks = 8;   // phase-conditioned output stacks (L2 -> L3 -> L4)
-constexpr int kValueL2 = 16;
-constexpr int kValueL3 = 32;
+constexpr int kValueL2 = 32;
+constexpr int kValueL3 = 64;
 
 struct Wdl {
   float win = 0.0f;
@@ -240,6 +251,7 @@ void Init();
 
 // Identifiers of the compiled mappings, stored in weight-file headers.
 uint32_t FeatureSetId();
+uint32_t ValueFeatureSetId();
 uint32_t PolicyFeatureSetId();
 uint32_t BucketTableId(bool see_doubling);
 

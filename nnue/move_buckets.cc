@@ -96,6 +96,23 @@ MoveBucketContext MakeMoveBucketContext(const ShogiBoard& board) {
     const int eidx = ctx.enemy_king.as_idx();
     const Color them = ~ctx.stm;
     ctx.enemy_king_ring = lczero::ShogiTables::KingEffectBB[eidx];
+    const int ef = eidx / 9;
+    const int er = eidx % 9;
+    for (int df = -2; df <= 2; ++df) {
+      for (int dr = -2; dr <= 2; ++dr) {
+        if (df >= -1 && df <= 1 && dr >= -1 && dr <= 1) continue;
+        const int nf = ef + df;
+        const int nr = er + dr;
+        if (nf >= 0 && nf < 9 && nr >= 0 && nr < 9) {
+          ctx.enemy_king_outer.Set(Square::FromIdx(static_cast<uint8_t>(nf * 9 + nr)));
+        }
+      }
+    }
+    ctx.enemy_drop_targets =
+        ctx.enemy_king_ring | board.pieces(them, lczero::kRook) |
+        board.pieces(them, lczero::kDragon) |
+        board.pieces(them, lczero::kBishop) |
+        board.pieces(them, lczero::kHorse);
     ctx.dc_blockers = board.ComputeBlockersForKing(them) & board.pieces(ctx.stm);
 
     using namespace lczero::ShogiTables;
@@ -179,8 +196,15 @@ int MoveBucket(const ShogiBoard& board, const MoveBucketContext& ctx, Move m) {
     int zone = 0;
     if (ctx.enemy_king_ring.Test(m.to())) {
       zone = 1;
-    } else if (ctx.own_king_ring.Test(m.to())) {
+    } else if (ctx.enemy_king_outer.Test(m.to())) {
       zone = 2;
+    } else if (ctx.enemy_drop_targets.Any() &&
+               (board.PieceAttacks(m.drop_piece(), stm, m.to(), ctx.occ) &
+                ctx.enemy_drop_targets)
+                   .Any()) {
+      zone = 3;
+    } else if (ctx.own_king_ring.Test(m.to())) {
+      zone = 4;
     }
     const int drop_ctx = zone * 2 + (check ? 1 : 0);
     return kBoardContextBuckets + drop_ctx * kDropBuckets + drop_base;

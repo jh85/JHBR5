@@ -139,9 +139,9 @@ int main(int argc, char** argv) {
   // 4. Regression values (seed 1, L1 256/512, first three positions of legal100).
   {
     struct Exp { const char* sfen; float w, d, l; };
-    // Filled in from the first validated FS3 run.
+    // Filled in from the first validated FS3-W (L2=32, L3=64) run.
     static const Exp kExpected[] = {
-        {"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1", 0.238164f, 0.433538f, 0.328298f},
+        {"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1", 0.128980f, 0.575848f, 0.295172f},
     };
     nnue::Evaluator ev(nets);
     for (const Exp& e : kExpected) {

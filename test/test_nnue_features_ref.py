@@ -33,15 +33,19 @@ POLICY_OWN_KING_OFF = POLICY_HAND_OFF + 76
 POLICY_OPP_KING_OFF = POLICY_OWN_KING_OFF + 700
 POLICY_CHECK_OFF = POLICY_OPP_KING_OFF + 700
 POLICY_RING_OFF = POLICY_CHECK_OFF + 31
-POLICY_CHECK_DROP_OFF = POLICY_RING_OFF + 128
+POLICY_COUNT_OFF = POLICY_RING_OFF + 192
+POLICY_CHECK_DROP_OFF = POLICY_COUNT_OFF + 256
 POLICY_DROP_RING_OFF = POLICY_CHECK_DROP_OFF + 56
-POLICY_INPUTS = POLICY_DROP_RING_OFF + 56
+POLICY_OUTER_RING_OFF = POLICY_DROP_RING_OFF + 224
+POLICY_OPEN_RAY_OFF = POLICY_OUTER_RING_OFF + 96
+POLICY_PINNED_OFF = POLICY_OPEN_RAY_OFF + 32
+POLICY_INPUTS = POLICY_PINNED_OFF + 6
 
 BOARD_BASE_BUCKETS = 8115 + 1397
 DROP_BUCKETS = 531
 BASE_BUCKETS = BOARD_BASE_BUCKETS + DROP_BUCKETS
 BOARD_CTX_BUCKETS = 2 * BOARD_BASE_BUCKETS
-NUM_BUCKETS = BOARD_CTX_BUCKETS + 6 * DROP_BUCKETS
+NUM_BUCKETS = BOARD_CTX_BUCKETS + 10 * DROP_BUCKETS
 SEE_THRESHOLD = -90
 CLS = {0: 7, 1: 0, 2: 1, 3: 2, 4: 3, 5: 5, 6: 6, 7: 4, 8: 4, 9: 4, 10: 4, 11: 4, 12: 5, 13: 6}
 RING_DIRS = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
@@ -468,6 +472,8 @@ def policy(pos):
     mir = should_mirror(frame_sq(stm, own_ksq) if own_ksq is not None else 0)
     att = pos.attacked_by(1 - stm)
     dfd = pos.attacked_by(stm)
+    att_nk = {BLACK: pos.attacked_by(BLACK, include_king=False),
+              WHITE: pos.attacked_by(WHITE, include_king=False)}
     own_km = frame_sq_m(stm, own_ksq, mir) if own_ksq is not None else None
     opp_km = frame_sq_m(stm, opp_ksq, mir) if opp_ksq is not None else None
     out = []
@@ -516,28 +522,50 @@ def policy(pos):
         kf, kr = divmod(mksq, 9)
         dr_sign = 1 if ko == 0 else -1
         att_enemy = att if ko == 0 else dfd
-        att_def = dfd if ko == 0 else att
+        att_def_nk = att_nk[kc]
         for d, (df, dr) in enumerate(RING_DIRS):
             nf, nr = kf + df, kr + dr * dr_sign
             if 0 <= nf < 9 and 0 <= nr < 9:
                 mf = sq_of(nf, nr)
                 fsq = mirror_sq(mf) if mir else mf
                 rsq = fsq if stm == BLACK else 80 - fsq
-                st = ring_state(pos, kc, rsq, att_enemy, att_def)
-                if ko == 1 and st >= 6:
+                st = ring_state_fs3(pos, kc, rsq, att_enemy, att_def_nk)
+                ac = min(len(pos.attackers_to(rsq, atk, include_king=True)), 3)
+                dc = min(len(pos.attackers_to(rsq, kc, include_king=False)), 3)
+                out.append(POLICY_COUNT_OFF + ((ko * 8 + d) * 16 + ac * 4 + dc))
+                if st >= 10:
+                    undef = 1 if st == 10 else 0
                     for h in range(7):
                         if pos.hand[atk][h] > 0:
-                            out.append(POLICY_DROP_RING_OFF + h * 8 + d)
+                            out.append(POLICY_DROP_RING_OFF + (((ko * 7 + h) * 8 + d) * 2 + undef))
             else:
                 st = 0
-            out.append(POLICY_RING_OFF + (ko * 8 + d) * 8 + st)
+            out.append(POLICY_RING_OFF + (ko * 8 + d) * 12 + st)
         for h in range(7):
             if pos.hand[atk][h] == 0:
                 continue
             chk_sq = attacks(h + 1, kc, ksq, pos.occ) & empty_sq
             if chk_sq:
-                best = best_check_drop_state(chk_sq, att_enemy, att_def)
+                best = best_check_drop_state(chk_sq, att_enemy, att_def_nk)
                 out.append(POLICY_CHECK_DROP_OFF + (ko * 7 + h) * 4 + best)
+        for o, (df, dr) in enumerate(OUTER_DIRS):
+            nf, nr = kf + df, kr + dr * dr_sign
+            if 0 <= nf < 9 and 0 <= nr < 9:
+                mf = sq_of(nf, nr)
+                fsq = mirror_sq(mf) if mir else mf
+                osq = fsq if stm == BLACK else 80 - fsq
+                if osq in pos.board:
+                    if pos.board[osq][0] == atk:
+                        out.append(POLICY_OUTER_RING_OFF + (ko * 16 + o) * 3 + 0)
+                    elif osq in att_enemy:
+                        out.append(POLICY_OUTER_RING_OFF + (ko * 16 + o) * 3 + 2)
+                elif osq in att_enemy:
+                    out.append(POLICY_OUTER_RING_OFF + (ko * 16 + o) * 3 + 1)
+        rook_open = min(len(attacks(6, BLACK, ksq, pos.occ) & empty_sq), 7)
+        bishop_open = min(len(attacks(5, BLACK, ksq, pos.occ) & empty_sq), 7)
+        out.append(POLICY_OPEN_RAY_OFF + (ko * 2 + 0) * 8 + rook_open)
+        out.append(POLICY_OPEN_RAY_OFF + (ko * 2 + 1) * 8 + bishop_open)
+        out.append(POLICY_PINNED_OFF + ko * 3 + min(pos.pinned_own_count(kc), 2))
     return sorted(out)
 
 
@@ -581,8 +609,29 @@ def bucket(pos, usi):
         to = frame_sq_m(stm, to_real, mir)
         drop_base = (T["drop_off"][h] - BOARD_BASE_BUCKETS) + rank_in(T["drop"][h], to)
         opp_ring = attacks(8, BLACK, opp_ksq, set()) if opp_ksq is not None else set()
+        opp_outer = set()
+        if opp_ksq is not None:
+            ef, er = divmod(opp_ksq, 9)
+            for df, dr in OUTER_DIRS:
+                nf, nr = ef + df, er + dr
+                if 0 <= nf < 9 and 0 <= nr < 9:
+                    opp_outer.add(sq_of(nf, nr))
+        enemy_targets = set(opp_ring)
+        if opp_ksq is not None:
+            for s, (c, idx) in pos.board.items():
+                if c == 1 - stm and idx in (5, 6, 13, 14):
+                    enemy_targets.add(s)
         own_ring = attacks(8, BLACK, own_ksq, set()) if own_ksq is not None else set()
-        zone = 1 if to_real in opp_ring else (2 if to_real in own_ring else 0)
+        if to_real in opp_ring:
+            zone = 1
+        elif to_real in opp_outer:
+            zone = 2
+        elif enemy_targets and (attacks(h + 1, stm, to_real, pos.occ) & enemy_targets):
+            zone = 3
+        elif to_real in own_ring:
+            zone = 4
+        else:
+            zone = 0
         ctx = zone * 2 + (1 if chk else 0)
         return BOARD_CTX_BUCKETS + ctx * DROP_BUCKETS + drop_base
     frm_real = parse_usi_sq(usi[0:2])
