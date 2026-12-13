@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-13T11:36:25.081043+00:00",
+  "updated_utc": "2026-12-13T18:57:36.729952+00:00",
   "architecture": "JHBR5-FS3-W/MB3 (ValueNet: mirrored 45 king buckets, 8 phase stacks, l1=1024, widened MLP head l2=32/l3=64, 1,132 FS3 non-king-defended king-attack/count/checker/5x5-ray/pin features + bounded BNS root-mate guard; PolicyNet: FS3 11,441 features l1=4096 + MB3 48,668 drop-zone-enriched SEE buckets)",
   "active_best": {
-    "generation": "fs3w_v2_pfs3",
+    "generation": "fs3w_v3_pfs3",
     "value_net": "nets/best/value.nn",
-    "value_source": "fs3_v2",
-    "value_sha256": "83b649179c65925871d7d96a3e88cded4c9b801f6e5a3c87c0137ddc5f22b039",
+    "value_source": "fs3_v3",
+    "value_sha256": "81f6467bd99ca4a57c5de12a9df1860a5508954d4561322f6ab51ff59185329a",
     "policy_net": "nets/best/policy.nn",
     "policy_source": "policy_fs3",
     "policy_sha256": "05e5d821b2fdcd02e7b5ff2e769f9699bca4870a5cc7421d798fa8fd2bb6a72e"
@@ -1914,6 +1914,198 @@
         ]
       },
       "promoted": true
+    },
+    {
+      "id": "fs3_v3",
+      "stage": "ValueNet FS3-W v3 (l1=1024, l2=32, l3=64 fresh 1.00-epoch on 65.62M phase-balanced Fisher-Yates shuffled mix: FS3 mix + 24.09M Suisho ply 1-55 + 2.0M FukauraOu ply 8-55 + Gen 6 self-play + 2-ply endgames; wdl_lambda=0.85; passed 5/5 multi-phase gates; equal-time SPRT +44.8 Elo 95% CI [+9.1, +81.4] LOS 99.3% over FS3-W v2)",
+      "value_net": "nets/fs3_v3/value.nn",
+      "value_sha256": "81f6467bd99ca4a57c5de12a9df1860a5508954d4561322f6ab51ff59185329a",
+      "policy_net": "nets/policy_fs3/policy.nn",
+      "policy_sha256": "05e5d821b2fdcd02e7b5ff2e769f9699bca4870a5cc7421d798fa8fd2bb6a72e",
+      "val_suisho_fuka": {
+        "value": {
+          "all": {
+            "n": 50000,
+            "wdl_ce": 0.68578,
+            "score_mae": 0.13091,
+            "calib_bias": 0.00535
+          },
+          "quiet": {
+            "n": 4704,
+            "wdl_ce": 0.93507,
+            "score_mae": 0.09646,
+            "calib_bias": 0.00568
+          },
+          "non_quiet": {
+            "n": 45296,
+            "wdl_ce": 0.6599,
+            "score_mae": 0.13449,
+            "calib_bias": 0.00531
+          },
+          "opening": {
+            "n": 5187,
+            "wdl_ce": 1.03409,
+            "score_mae": 0.09204,
+            "calib_bias": 0.00155
+          },
+          "middlegame": {
+            "n": 15808,
+            "wdl_ce": 0.9494,
+            "score_mae": 0.15566,
+            "calib_bias": 0.00995
+          },
+          "endgame": {
+            "n": 29005,
+            "wdl_ce": 0.47982,
+            "score_mae": 0.12437,
+            "calib_bias": 0.00352
+          }
+        },
+        "policy": {
+          "all": {
+            "n": 50000,
+            "top1": 0.521,
+            "top5": 0.8726,
+            "kl": 0.63345
+          },
+          "board": {
+            "n": 37145,
+            "top1": 0.5781,
+            "top5": 0.9081,
+            "kl": 0.55927
+          },
+          "drop": {
+            "n": 12855,
+            "top1": 0.3561,
+            "top5": 0.77,
+            "kl": 0.8478
+          },
+          "quiet": {
+            "n": 20645,
+            "top1": 0.3691,
+            "top5": 0.7733,
+            "kl": 0.73959
+          },
+          "tactical": {
+            "n": 29355,
+            "top1": 0.6278,
+            "top5": 0.9424,
+            "kl": 0.55881
+          }
+        }
+      },
+      "val_perturb_fuka": {
+        "value": {
+          "all": {
+            "n": 49743,
+            "wdl_ce": 0.46072,
+            "score_mae": 0.12508,
+            "calib_bias": -0.05252
+          },
+          "quiet": {
+            "n": 2200,
+            "wdl_ce": 0.62659,
+            "score_mae": 0.09825,
+            "calib_bias": -0.03654
+          },
+          "non_quiet": {
+            "n": 47543,
+            "wdl_ce": 0.45304,
+            "score_mae": 0.12632,
+            "calib_bias": -0.05326
+          },
+          "opening": {
+            "n": 6301,
+            "wdl_ce": 0.58975,
+            "score_mae": 0.09877,
+            "calib_bias": -0.04154
+          },
+          "middlegame": {
+            "n": 16744,
+            "wdl_ce": 0.55825,
+            "score_mae": 0.1561,
+            "calib_bias": -0.06627
+          },
+          "endgame": {
+            "n": 26698,
+            "wdl_ce": 0.36909,
+            "score_mae": 0.11183,
+            "calib_bias": -0.04649
+          }
+        },
+        "policy": {
+          "all": {
+            "n": 49743,
+            "top1": 0.5764,
+            "top5": 0.9024,
+            "kl": 0.62863
+          },
+          "board": {
+            "n": 39540,
+            "top1": 0.6293,
+            "top5": 0.9274,
+            "kl": 0.56888
+          },
+          "drop": {
+            "n": 10203,
+            "top1": 0.3715,
+            "top5": 0.8054,
+            "kl": 0.86018
+          },
+          "quiet": {
+            "n": 11870,
+            "top1": 0.3221,
+            "top5": 0.7463,
+            "kl": 0.81381
+          },
+          "tactical": {
+            "n": 37873,
+            "top1": 0.6561,
+            "top5": 0.9513,
+            "kl": 0.57059
+          }
+        }
+      },
+      "val_2ply_endgames": {
+        "val_suisho_2ply": {
+          "n": 2048,
+          "wdl_ce": 0.6387,
+          "score_mae": 0.1378
+        },
+        "val_perturb_2ply": {
+          "n": 2048,
+          "wdl_ce": 0.4738,
+          "score_mae": 0.1432
+        }
+      },
+      "sprt_200ms_2t": {
+        "pairs": 160,
+        "score": 0.5641,
+        "elo": 44.76,
+        "elo_ci95": [
+          9.13,
+          81.36
+        ],
+        "pentanomial": [
+          25,
+          2,
+          86,
+          1,
+          46
+        ],
+        "llr": 2.453,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          178,
+          5,
+          137
+        ]
+      },
+      "promoted": true
     }
   ],
   "search_tuning": {
@@ -2117,6 +2309,37 @@
       },
       "rounds": 6,
       "pairs": 96
+    },
+    "sprt_val_fs3w_v3_vs_v2_200ms": {
+      "sprt": {
+        "pairs": 160,
+        "score": 0.5641,
+        "elo": 44.76,
+        "elo_ci95": [
+          9.13,
+          81.36
+        ],
+        "pentanomial": [
+          25,
+          2,
+          86,
+          1,
+          46
+        ],
+        "llr": 2.453,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          178,
+          5,
+          137
+        ]
+      },
+      "rounds": 10,
+      "pairs": 160
     }
   }
 }
