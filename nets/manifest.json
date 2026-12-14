@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-14T09:12:14.881993+00:00",
+  "updated_utc": "2026-12-14T20:07:39.533282+00:00",
   "architecture": "JHBR5-FS3-W/MB3 (ValueNet: mirrored 45 king buckets, 8 phase stacks, l1=1024, widened MLP head l2=32/l3=64, 1,132 FS3 non-king-defended king-attack/count/checker/5x5-ray/pin features + bounded BNS root-mate guard; PolicyNet: FS3 11,441 features l1=4096 + MB3 48,668 drop-zone-enriched SEE buckets)",
   "active_best": {
     "generation": "fs3w_v3_pfs3v2",
@@ -2297,6 +2297,39 @@
         ]
       },
       "promoted": false
+    },
+    {
+      "id": "fs3_v6",
+      "stage": "Rejected ValueNet experiment: 75.7M zero-raw-Suisho-endgame mix passed 6/6 phase_gate checks (val_loss 0.5707, qb=1024) but lost -14.12 Elo in 200ms SPRT vs fs3_v3; root-caused to gen7/selfplay.rec having meanQ=0.6618 (mean|cp|=1477 in opening due to --random-plies 4 + temp=1.0 on top of ply 15-26 book openings)",
+      "value_net": "nets/fs3_v6/value.nn",
+      "sprt_200ms_2t": {
+        "pairs": 160,
+        "score": 0.4797,
+        "elo": -14.12,
+        "elo_ci95": [
+          -53.06,
+          24.46
+        ],
+        "pentanomial": [
+          43,
+          4,
+          74,
+          1,
+          38
+        ],
+        "llr": -1.717,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          151,
+          5,
+          164
+        ]
+      },
+      "promoted": false
     }
   ],
   "search_tuning": {
@@ -2620,6 +2653,37 @@
           153,
           2,
           165
+        ]
+      },
+      "rounds": 10,
+      "pairs": 160
+    },
+    "sprt_val_fs3_v6_vs_v3_200ms": {
+      "sprt": {
+        "pairs": 160,
+        "score": 0.4797,
+        "elo": -14.12,
+        "elo_ci95": [
+          -53.06,
+          24.46
+        ],
+        "pentanomial": [
+          43,
+          4,
+          74,
+          1,
+          38
+        ],
+        "llr": -1.717,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          151,
+          5,
+          164
         ]
       },
       "rounds": 10,
