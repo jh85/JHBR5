@@ -1,15 +1,15 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-13T18:57:36.729952+00:00",
+  "updated_utc": "2026-12-14T09:12:14.881993+00:00",
   "architecture": "JHBR5-FS3-W/MB3 (ValueNet: mirrored 45 king buckets, 8 phase stacks, l1=1024, widened MLP head l2=32/l3=64, 1,132 FS3 non-king-defended king-attack/count/checker/5x5-ray/pin features + bounded BNS root-mate guard; PolicyNet: FS3 11,441 features l1=4096 + MB3 48,668 drop-zone-enriched SEE buckets)",
   "active_best": {
-    "generation": "fs3w_v3_pfs3",
+    "generation": "fs3w_v3_pfs3v2",
     "value_net": "nets/best/value.nn",
     "value_source": "fs3_v3",
     "value_sha256": "81f6467bd99ca4a57c5de12a9df1860a5508954d4561322f6ab51ff59185329a",
     "policy_net": "nets/best/policy.nn",
-    "policy_source": "policy_fs3",
-    "policy_sha256": "05e5d821b2fdcd02e7b5ff2e769f9699bca4870a5cc7421d798fa8fd2bb6a72e"
+    "policy_source": "policy_fs3_v2p",
+    "policy_sha256": "5730ad2da3c7fa3a8b9aaf096bc785908886635dfe5186923b728a2190889aab"
   },
   "generations": [
     {
@@ -2106,6 +2106,197 @@
         ]
       },
       "promoted": true
+    },
+    {
+      "id": "policy_fs3_v2p",
+      "stage": "Overnight PolicyNet FS3/MB3 v2-polish (51.8M 100% soft visit distributions: 23M suisho_fuka + 12M open_mid_fuka + 8M perturb/king_attack + 5M 2-ply endgames + 3.8M Gen 6/7 MCTS; val_loss 0.6311->0.6144; equal-time SPRT +15.2 Elo 162W-10D-148L; external FukauraOu 150n gauntlet +17.7 Elo: -112.3 -> -94.6 Elo)",
+      "value_net": "nets/fs3_v3/value.nn",
+      "value_sha256": "81f6467bd99ca4a57c5de12a9df1860a5508954d4561322f6ab51ff59185329a",
+      "policy_net": "nets/policy_fs3_v2p/policy.nn",
+      "policy_sha256": "5730ad2da3c7fa3a8b9aaf096bc785908886635dfe5186923b728a2190889aab",
+      "val_suisho_fuka": {
+        "policy": {
+          "all": {
+            "n": 50000,
+            "top1": 0.5285,
+            "top5": 0.8786,
+            "kl": 0.61229
+          },
+          "board": {
+            "n": 37145,
+            "top1": 0.5875,
+            "top5": 0.9121,
+            "kl": 0.539
+          },
+          "drop": {
+            "n": 12855,
+            "top1": 0.3579,
+            "top5": 0.7816,
+            "kl": 0.82406
+          },
+          "quiet": {
+            "n": 20645,
+            "top1": 0.3886,
+            "top5": 0.7877,
+            "kl": 0.70359
+          },
+          "tactical": {
+            "n": 29355,
+            "top1": 0.6268,
+            "top5": 0.9425,
+            "kl": 0.54808
+          }
+        }
+      },
+      "val_perturb_fuka": {
+        "policy": {
+          "all": {
+            "n": 49743,
+            "top1": 0.5828,
+            "top5": 0.9038,
+            "kl": 0.6166
+          },
+          "board": {
+            "n": 39540,
+            "top1": 0.6359,
+            "top5": 0.9284,
+            "kl": 0.55721
+          },
+          "drop": {
+            "n": 10203,
+            "top1": 0.377,
+            "top5": 0.8083,
+            "kl": 0.84677
+          },
+          "quiet": {
+            "n": 11870,
+            "top1": 0.336,
+            "top5": 0.7554,
+            "kl": 0.79115
+          },
+          "tactical": {
+            "n": 37873,
+            "top1": 0.6601,
+            "top5": 0.9503,
+            "kl": 0.56189
+          }
+        }
+      },
+      "sprt_200ms_2t": {
+        "pairs": 160,
+        "score": 0.5219,
+        "elo": 15.21,
+        "elo_ci95": [
+          -23.07,
+          53.86
+        ],
+        "pentanomial": [
+          37,
+          1,
+          76,
+          3,
+          43
+        ],
+        "llr": 0.179,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          162,
+          10,
+          148
+        ]
+      },
+      "external_fukauraou_150n_32pairs": {
+        "baseline_fs3v3_polv1": {
+          "wdl_jhbr5": [
+            21,
+            2,
+            41
+          ],
+          "score": 0.3438,
+          "elo_vs_fuka150n": -112.3
+        },
+        "candidate_fs3v3_polv2p": {
+          "wdl_jhbr5": [
+            22,
+            3,
+            39
+          ],
+          "score": 0.3672,
+          "elo_vs_fuka150n": -94.6,
+          "delta_elo": 17.7
+        }
+      },
+      "promoted": true
+    },
+    {
+      "id": "fs3_v4_polish",
+      "stage": "Rejected ValueNet experiment: 178.8M Suisho-heavy pretrain + 51.8M 2nd-epoch polish (qb=512, meanQ=0.5161); failed endgame CE gate (0.4877 vs 0.4800); SPRT -11.95 Elo vs fs3_v3",
+      "value_net": "nets/fs3_v4/value_polish.nn",
+      "sprt_200ms_2t": {
+        "pairs": 160,
+        "score": 0.4828,
+        "elo": -11.95,
+        "elo_ci95": [
+          -49.27,
+          25.1
+        ],
+        "pentanomial": [
+          39,
+          5,
+          79,
+          2,
+          35
+        ],
+        "llr": -1.711,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          151,
+          7,
+          162
+        ]
+      },
+      "promoted": false
+    },
+    {
+      "id": "fs3_v5",
+      "stage": "Rejected ValueNet experiment: 104.2M fresh 1-epoch with 35.3M raw Suisho endgames (diluted perturb_1ply CE 0.4607->0.4800 despite record suisho_1ply CE 0.6821); SPRT -13.03 Elo vs fs3_v3",
+      "value_net": "nets/fs3_v5/value.nn",
+      "sprt_200ms_2t": {
+        "pairs": 160,
+        "score": 0.4813,
+        "elo": -13.03,
+        "elo_ci95": [
+          -51.54,
+          25.15
+        ],
+        "pentanomial": [
+          43,
+          1,
+          78,
+          1,
+          37
+        ],
+        "llr": -1.682,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          153,
+          2,
+          165
+        ]
+      },
+      "promoted": false
     }
   ],
   "search_tuning": {
@@ -2336,6 +2527,99 @@
           178,
           5,
           137
+        ]
+      },
+      "rounds": 10,
+      "pairs": 160
+    },
+    "sprt_pol_fs3_v2p_vs_v1_200ms": {
+      "sprt": {
+        "pairs": 160,
+        "score": 0.5219,
+        "elo": 15.21,
+        "elo_ci95": [
+          -23.07,
+          53.86
+        ],
+        "pentanomial": [
+          37,
+          1,
+          76,
+          3,
+          43
+        ],
+        "llr": 0.179,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          162,
+          10,
+          148
+        ]
+      },
+      "rounds": 10,
+      "pairs": 160
+    },
+    "sprt_val_fs3_v4p_vs_v3_200ms": {
+      "sprt": {
+        "pairs": 160,
+        "score": 0.4828,
+        "elo": -11.95,
+        "elo_ci95": [
+          -49.27,
+          25.1
+        ],
+        "pentanomial": [
+          39,
+          5,
+          79,
+          2,
+          35
+        ],
+        "llr": -1.711,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          151,
+          7,
+          162
+        ]
+      },
+      "rounds": 10,
+      "pairs": 160
+    },
+    "sprt_val_fs3_v5_vs_v3_200ms": {
+      "sprt": {
+        "pairs": 160,
+        "score": 0.4813,
+        "elo": -13.03,
+        "elo_ci95": [
+          -51.54,
+          25.15
+        ],
+        "pentanomial": [
+          43,
+          1,
+          78,
+          1,
+          37
+        ],
+        "llr": -1.682,
+        "lower": -2.944,
+        "upper": 2.944,
+        "elo0": 0.0,
+        "elo1": 25.0,
+        "result": "continue",
+        "wdl_b": [
+          153,
+          2,
+          165
         ]
       },
       "rounds": 10,

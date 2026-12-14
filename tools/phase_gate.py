@@ -143,6 +143,7 @@ def main():
         ("middlegame MAE <= threshold", c["suisho_1ply"]["middlegame"]["mae"] <= args.max_mid_mae),
         ("endgame CE <= base + 0.005", c["suisho_1ply"]["endgame"]["ce"] <= b["suisho_1ply"]["endgame"]["ce"] + 0.005),
         ("2ply endgame CE <= base + 0.008", c["suisho_2ply"]["all"]["ce"] <= b["suisho_2ply"]["all"]["ce"] + 0.008),
+        ("perturb 1ply CE <= base + 0.005", c["perturb_1ply"]["all"]["ce"] <= b["perturb_1ply"]["all"]["ce"] + 0.005),
         ("suisho all |bias| <= threshold", abs(c["suisho_1ply"]["all"]["bias"]) <= args.max_abs_bias),
     ]
     print("\n=== HARD GATE CHECKS ===")
