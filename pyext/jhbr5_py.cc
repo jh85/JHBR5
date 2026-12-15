@@ -162,7 +162,7 @@ class BatchReader {
     std::vector<int64_t> v_bucket(n);
     std::vector<int64_t> mv_bucket, mv_base_bucket, mv_off{0};
     std::vector<float> mv_visits, score(n), result(n);
-    std::vector<int32_t> ply(n), n_moves(n);
+    std::vector<int32_t> ply(n), plies_left(n), n_moves(n);
     std::vector<uint8_t> has_dist(n), flags(n);
     nnue::FeatureList<nnue::kMaxActiveA> fa;
     nnue::FeatureList<nnue::kMaxActiveB> fb;
@@ -203,6 +203,7 @@ class BatchReader {
         score[i] = static_cast<float>(r.head.score);
         result[i] = static_cast<float>(r.head.result);
         ply[i] = r.head.game_ply;
+        plies_left[i] = r.head.reserved;
         has_dist[i] = r.head.n_dist > 0 || (move_fallback_ && r.head.move != 0);
         flags[i] = r.head.flags;
 
@@ -250,6 +251,7 @@ class BatchReader {
     d["score"] = Vec(score);
     d["result"] = Vec(result);
     d["ply"] = Vec(ply);
+    d["plies_left"] = Vec(plies_left);
     d["has_dist"] = Vec(has_dist);
     d["flags"] = Vec(flags);
     d["mv_bucket"] = Vec(mv_bucket);
@@ -286,7 +288,8 @@ class PyRecordWriter {
     if (!writer_.Open(path, &err)) throw std::runtime_error(err);
   }
   void Write(const std::string& sfen, int score, const std::string& move_usi, int ply,
-             int result, const std::vector<std::pair<std::string, int>>& dist, int flags) {
+             int result, const std::vector<std::pair<std::string, int>>& dist, int flags,
+             int plies_left) {
     ShogiBoard board = BoardFromSfen(sfen);
     data::Record r;
     lczero::PackedSfen packed;
@@ -297,6 +300,7 @@ class PyRecordWriter {
     r.head.game_ply = static_cast<uint16_t>(std::max(ply, 0));
     r.head.result = static_cast<int8_t>(std::clamp(result, -1, 1));
     r.head.flags = static_cast<uint8_t>(flags);
+    r.head.reserved = static_cast<uint16_t>(std::clamp(plies_left, 0, 65535));
     int max_v = 0;
     for (const auto& [usi, v] : dist) max_v = std::max(max_v, v);
     for (const auto& [usi, v] : dist) {
@@ -365,7 +369,9 @@ PYBIND11_MODULE(jhbr5, m) {
   m.attr("VALUE_STACKS") = nnue::kValueStacks;
   m.attr("GROUP_A_INPUTS") = nnue::kGroupAInputs;
   m.attr("GROUP_B_INPUTS") = nnue::kGroupBInputs;
+  m.attr("GROUP_B_INPUTS_FS3") = nnue::kGroupBInputsFS3;
   m.attr("KING_ZONE_INPUTS") = nnue::kKingZoneInputs;
+  m.attr("ENTERING_KING_INPUTS") = nnue::kEnteringKingInputs;
   m.attr("POLICY_INPUTS") = nnue::kPolicyInputs;
   m.attr("NUM_SLOTS") = nnue::kNumSlots;
   m.attr("BASE_BUCKETS") = nnue::kBaseBuckets;
@@ -476,7 +482,7 @@ PYBIND11_MODULE(jhbr5, m) {
       .def(py::init<const std::string&>())
       .def("write", &PyRecordWriter::Write, py::arg("sfen"), py::arg("score"), py::arg("move"),
            py::arg("ply"), py::arg("result"), py::arg("dist") = std::vector<std::pair<std::string, int>>{},
-           py::arg("flags") = 0)
+           py::arg("flags") = 0, py::arg("plies_left") = 0)
       .def("close", &PyRecordWriter::Close)
       .def_property_readonly("written", &PyRecordWriter::written);
 }

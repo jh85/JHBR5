@@ -66,8 +66,10 @@ void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
 
 // Group B, from scratch (frame = side to move). Returns the number of leading
 // absolute board+hand slot features (all indices < kNumSlots) so ValueScratch
-// can evaluate `pst` without scanning threat/king-zone features.
-int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out);
+// can evaluate `pst` without scanning threat/king-zone/entering-king features.
+// Set `include_ek = false` when evaluating legacy FS3 ValueNet weights.
+int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
+                   bool include_ek = true);
 
 // Policy inputs (horizontally-mirrored stm frame).
 void PolicyFeatures(const ShogiBoard& board,

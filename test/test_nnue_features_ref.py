@@ -24,8 +24,9 @@ PAIRS_PER_OWNER = 8228
 THREAT_CLASSES = 16
 KING_ZONE_OFF = NUM_SLOTS + 2 * PAIRS_PER_OWNER * THREAT_CLASSES
 KING_ZONE_INPUTS = 192 + 256 + 24 + 18 + 4 + 224 + 224 + 56 + 96 + 32 + 6
+ENTERING_KING_INPUTS = 2 * 44
 GROUP_A = KING_BUCKETS * NUM_SLOTS
-GROUP_B = KING_ZONE_OFF + KING_ZONE_INPUTS
+GROUP_B = KING_ZONE_OFF + KING_ZONE_INPUTS + ENTERING_KING_INPUTS
 
 POLICY_BOARD = 2 * 14 * 81 * 4
 POLICY_HAND_OFF = POLICY_BOARD
@@ -203,9 +204,9 @@ def fnv1a(h, data):
 
 def feature_set_id():
     h = 2166136261
-    h = fnv1a(h, b"JHBR5-FS3")
+    h = fnv1a(h, b"JHBR5-FS4")
     for v in (KING_BUCKETS, VALUE_STACKS, NUM_SLOTS, GROUP_A, GROUP_B,
-              KING_ZONE_INPUTS, POLICY_INPUTS, THREAT_CLASSES):
+              KING_ZONE_INPUTS, ENTERING_KING_INPUTS, POLICY_INPUTS, THREAT_CLASSES):
         h = fnv1a(h, struct.pack("<i", v))
     flat = b"".join(struct.pack("<i", T["off"][t][s]) for t in range(14) for s in range(81))
     return fnv1a(h, flat)
@@ -462,6 +463,50 @@ def group_b(pos):
         out.append(KING_ZONE_OFF + 1094 + (ko * 2 + 0) * 8 + rook_open)
         out.append(KING_ZONE_OFF + 1094 + (ko * 2 + 1) * 8 + bishop_open)
         out.append(KING_ZONE_OFF + 1126 + ko * 3 + min(pos.pinned_own_count(kc), 2))
+
+    # FS4 rule-agnostic entering-king features
+    ek_off = KING_ZONE_OFF + 1132
+    for ko in (0, 1):
+        kc = stm if ko == 0 else 1 - stm
+        base = ek_off + ko * 44
+        if kc not in pos.king:
+            continue
+        ksq = pos.king[kc]
+        kr = frame_sq(kc, ksq) % 9
+        king_in_camp = kr <= 2
+        if king_in_camp:
+            out.append(base + 0)
+        elif kr == 3:
+            out.append(base + 1)
+        pcs_in_camp = 0
+        major_in_camp = 0
+        for s, (c, idx) in pos.board.items():
+            if c != kc or idx == 8:
+                continue
+            if (frame_sq(kc, s) % 9) <= 2:
+                pcs_in_camp += 1
+                if idx in (5, 6, 13, 14):  # B, R, +B, +R
+                    major_in_camp += 1
+        minor_in_camp = pcs_in_camp - major_in_camp
+        pts = major_in_camp * 5 + minor_in_camp
+        # hand: 0 P, 1 L, 2 N, 3 S, 4 B, 5 R, 6 G
+        h = pos.hand[kc]
+        pts += h[0] + h[1] + h[2] + h[3] + h[6] + (h[4] + h[5]) * 5
+        for k in range(min(pcs_in_camp, 12)):
+            out.append(base + 2 + k)
+        for p in range(10, min(pts, 34) + 1):
+            out.append(base + 14 + (p - 10))
+        if king_in_camp:
+            if pcs_in_camp >= 10:
+                out.append(base + 39)
+            if pts >= 24:
+                out.append(base + 40)
+            if pts >= 27:
+                out.append(base + 41)
+            if pts >= 28:
+                out.append(base + 42)
+            if pts >= 31:
+                out.append(base + 43)
     return sorted(out)
 
 

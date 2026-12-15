@@ -19,6 +19,7 @@ PairTables g_pairs;
 Bitboard g_below_mask[81];
 uint32_t g_feature_set_id = 0;
 uint32_t g_value_feature_set_id = 0;
+uint32_t g_value_fs3_feature_set_id = 0;
 uint32_t g_policy_feature_set_id = 0;
 uint32_t g_bucket_table_id[2] = {0, 0};
 bool g_initialized = false;
@@ -141,46 +142,48 @@ void Init() {
   InitMoveBuckets();
 
   uint32_t h = 2166136261u;
-  h = Fnv1a(h, "JHBR5-FS3", 9);
+  h = Fnv1a(h, "JHBR5-FS4", 9);
   h = FnvInt(h, kKingBuckets);
   h = FnvInt(h, kValueStacks);
   h = FnvInt(h, kNumSlots);
   h = FnvInt(h, kGroupAInputs);
   h = FnvInt(h, kGroupBInputs);
   h = FnvInt(h, kKingZoneInputs);
+  h = FnvInt(h, kEnteringKingInputs);
   h = FnvInt(h, kPolicyInputs);
   h = FnvInt(h, kThreatClasses);
   h = Fnv1a(h, g_pairs.off, sizeof(g_pairs.off));
   g_feature_set_id = h;
+  g_value_feature_set_id = h;
 
-  // FS3-V1 ValueNet feature-set id (trained when kPolicyInputs was 10819) so
-  // existing FS3 ValueNets stay seamlessly loadable alongside Policy FS3/MB3.
-  uint32_t hv = 2166136261u;
+  // FS3-V1 ValueNet feature-set id (266,772 Group B inputs, trained when
+  // kPolicyInputs was 10819) so existing FS3 ValueNets (e.g. FS3-W v3) stay
+  // seamlessly loadable alongside FS4 ValueNets and Policy FS3/MB3.
+  uint32_t hv3 = 2166136261u;
   constexpr int kFs2PolicyInputs = 10819;
-  hv = Fnv1a(hv, "JHBR5-FS3", 9);
-  hv = FnvInt(hv, kKingBuckets);
-  hv = FnvInt(hv, kValueStacks);
-  hv = FnvInt(hv, kNumSlots);
-  hv = FnvInt(hv, kGroupAInputs);
-  hv = FnvInt(hv, kGroupBInputs);
-  hv = FnvInt(hv, kKingZoneInputs);
-  hv = FnvInt(hv, kFs2PolicyInputs);
-  hv = FnvInt(hv, kThreatClasses);
-  hv = Fnv1a(hv, g_pairs.off, sizeof(g_pairs.off));
-  g_value_feature_set_id = hv;
+  hv3 = Fnv1a(hv3, "JHBR5-FS3", 9);
+  hv3 = FnvInt(hv3, kKingBuckets);
+  hv3 = FnvInt(hv3, kValueStacks);
+  hv3 = FnvInt(hv3, kNumSlots);
+  hv3 = FnvInt(hv3, kGroupAInputs);
+  hv3 = FnvInt(hv3, kGroupBInputsFS3);
+  hv3 = FnvInt(hv3, kKingZoneInputs);
+  hv3 = FnvInt(hv3, kFs2PolicyInputs);
+  hv3 = FnvInt(hv3, kThreatClasses);
+  hv3 = Fnv1a(hv3, g_pairs.off, sizeof(g_pairs.off));
+  g_value_fs3_feature_set_id = hv3;
 
-  // Legacy FS2 policy feature-set id.
+  // FS3 PolicyNet feature-set id (kPolicyInputs = 11441) so existing Policy
+  // FS3/MB3 nets stay seamlessly loadable without re-exporting.
   uint32_t hp = 2166136261u;
-  constexpr int kFs2KingZoneInputs = 430;
-  constexpr int kFs2GroupBInputs = kKingZoneOff + kFs2KingZoneInputs;
-  hp = Fnv1a(hp, "JHBR5-FS2", 9);
+  hp = Fnv1a(hp, "JHBR5-FS3", 9);
   hp = FnvInt(hp, kKingBuckets);
   hp = FnvInt(hp, kValueStacks);
   hp = FnvInt(hp, kNumSlots);
   hp = FnvInt(hp, kGroupAInputs);
-  hp = FnvInt(hp, kFs2GroupBInputs);
-  hp = FnvInt(hp, kFs2KingZoneInputs);
-  hp = FnvInt(hp, kFs2PolicyInputs);
+  hp = FnvInt(hp, kGroupBInputsFS3);
+  hp = FnvInt(hp, kKingZoneInputs);
+  hp = FnvInt(hp, kPolicyInputs);
   hp = FnvInt(hp, kThreatClasses);
   hp = Fnv1a(hp, g_pairs.off, sizeof(g_pairs.off));
   g_policy_feature_set_id = hp;
@@ -206,6 +209,11 @@ uint32_t FeatureSetId() {
 uint32_t ValueFeatureSetId() {
   assert(g_initialized);
   return g_value_feature_set_id;
+}
+
+uint32_t ValueFeatureSetIdFS3() {
+  assert(g_initialized);
+  return g_value_fs3_feature_set_id;
 }
 
 uint32_t PolicyFeatureSetId() {
@@ -322,7 +330,8 @@ void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
   st->initialized = true;
 }
 
-int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out) {
+int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
+                   bool include_ek) {
   out->Clear();
   const Color stm = board.side_to_move();
   const Bitboard occ = board.occupied();
@@ -566,6 +575,40 @@ int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out) {
     const int pinned_cnt = std::min(
         (board.ComputeBlockersForKing(kc) & def_pieces).PopCount(), 2);
     out->Push(kKingZoneOff + kOffPinned + ko * 3 + pinned_cnt);
+  }
+
+  // 4. Rule-agnostic entering-king features (JHBR5-FS4).
+  //    Encodes raw camp pieces (1..12) and raw points (10..34) so both
+  //    CSARule27 (28/27) and CSARule24 (24 draw / 31 win) are fully resolved.
+  if (include_ek) {
+    const Color ek_color[2] = {stm, ~stm};
+    for (int ko = 0; ko < 2; ++ko) {
+      const Color kc = ek_color[ko];
+      const int base = kEnteringKingOff + ko * kEnteringKingPerSide;
+      const Square ksq = board.king_square(kc);
+      if (!ksq.IsValid()) continue;
+      const auto ek = board.ComputeEnteringKingInfo(kc);
+      if (ek.king_in_camp) {
+        out->Push(base + 0);
+      } else if ((FrameSq(kc, ksq) % 9) == 3) {
+        out->Push(base + 1);
+      }
+      const int pcs = std::min(ek.pieces_in_camp, 12);
+      for (int k = 0; k < pcs; ++k) {
+        out->Push(base + 2 + k);
+      }
+      const int pts_hi = std::min(ek.points, 34);
+      for (int p = 10; p <= pts_hi; ++p) {
+        out->Push(base + 14 + (p - 10));
+      }
+      if (ek.king_in_camp) {
+        if (ek.pieces_in_camp >= 10) out->Push(base + 39);
+        if (ek.points >= 24) out->Push(base + 40);
+        if (ek.points >= 27) out->Push(base + 41);
+        if (ek.points >= 28) out->Push(base + 42);
+        if (ek.points >= 31) out->Push(base + 43);
+      }
+    }
   }
 
   assert(out->n <= kMaxActiveB);

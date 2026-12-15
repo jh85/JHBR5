@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import jhbr5  # noqa: E402
 from data import RecordDataset  # noqa: E402
 from export import export_policy, export_value, DEFAULT_CALIB  # noqa: E402
-from model import PolicyNet, ValueNet, policy_loss, value_loss, value_target  # noqa: E402
+from model import PolicyNet, ValueNet, mlh_loss, policy_loss, value_loss, value_target  # noqa: E402
 
 
 def parse_args():
@@ -43,6 +43,8 @@ def parse_args():
     ap.add_argument("--wdl-lambda", type=float, default=0.7, help="weight of the score-derived WDL vs the game result")
     ap.add_argument("--score-scale", type=float, default=340.0)
     ap.add_argument("--score-offset", type=float, default=270.0)
+    ap.add_argument("--use-mlh", action="store_true", help="value: train auxiliary Moves-Left Head on records with plies_left > 0")
+    ap.add_argument("--mlh-weight", type=float, default=0.05, help="value: weight of SmoothL1 MLH loss")
     ap.add_argument("--no-see", action="store_true", help="policy: bucket table without SEE doubling")
     ap.add_argument("--policy-target", choices=["dist", "auto"], default="auto",
                     help="policy: 'dist' uses only records with a visit distribution; 'auto' also uses the played move of game records as a one-hot target")
@@ -126,7 +128,7 @@ def main():
     l1 = args.l1 or (1024 if args.net == "value" else 4096)
 
     if args.net == "value":
-        model = ValueNet(l1, factorise=not args.no_factoriser)
+        model = ValueNet(l1, factorise=not args.no_factoriser, use_mlh=args.use_mlh)
     else:
         model = PolicyNet(l1, see=see, factorise=not args.no_factoriser)
     model.to(device)
@@ -150,6 +152,7 @@ def main():
 
     def save(tag):
         ck = {"net": args.net, "l1": l1, "see": see, "factorise": not args.no_factoriser,
+              "use_mlh": bool(args.use_mlh and args.net == "value"),
               "state_dict": model.state_dict(), "optimizer": opt.state_dict(), "step": step,
               "feature_set_id": jhbr5.feature_set_id(), "bucket_table_id": jhbr5.bucket_table_id(see)}
         torch.save(ck, os.path.join(args.out, f"ckpt_{tag}.pt"))
@@ -176,8 +179,10 @@ def main():
             g["lr"] = lr_at(step, args)
         with amp_ctx:
             if args.net == "value":
-                logits = model(batch)
+                logits, pred_mlh = model.forward_with_mlh(batch)
                 loss = value_loss(logits, value_target(batch, args.wdl_lambda, args.score_scale, args.score_offset))
+                if pred_mlh is not None and args.mlh_weight > 0.0 and "plies_left" in batch:
+                    loss = loss + args.mlh_weight * mlh_loss(pred_mlh, batch["plies_left"])
             else:
                 logits, seg = model(batch)
                 loss = policy_loss(logits, seg, batch["mv_visits"], n,

@@ -1655,8 +1655,13 @@ ShogiBoard::EnteringKingInfo ShogiBoard::ComputeEnteringKingInfo(Color c) const 
   return info;
 }
 
-bool ShogiBoard::CanDeclareWin() const {
+bool ShogiBoard::CanDeclareWin(EnteringKingRule rule) const {
+  if (rule == EnteringKingRule::kNone) return false;
+
   Color us = side_to_move_;
+
+  // (2) Fast king-in-camp reject before computing checks/counts.
+  if (!KingInEnemyCamp(us)) return false;
 
   // (5) King must not be in check.
   if (InCheck(us)) return false;
@@ -1664,14 +1669,13 @@ bool ShogiBoard::CanDeclareWin() const {
   // Compute entering king info.
   EnteringKingInfo info = ComputeEnteringKingInfo(us);
 
-  // (2) King must be in enemy camp.
-  if (!info.king_in_camp) return false;
-
   // (4) At least 10 pieces (excluding king) in enemy camp.
   if (info.pieces_in_camp < 10) return false;
 
-  // (3) Point threshold: BLACK needs 28+, WHITE needs 27+.
-  int threshold = (us == BLACK) ? 28 : 27;
+  // (3) Point threshold by active rule.
+  int threshold = (rule == EnteringKingRule::kCsa24)
+                      ? 31
+                      : ((us == BLACK) ? 28 : 27);
   if (info.points < threshold) return false;
 
   return true;

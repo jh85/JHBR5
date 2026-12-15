@@ -56,13 +56,15 @@ class SparseGroup(nn.Module):
 
 
 class ValueNet(nn.Module):
-    def __init__(self, l1=1024, factorise=True, sparse=False):
+    def __init__(self, l1=1024, factorise=True, sparse=False, use_mlh=False, group_b_inputs=None):
         super().__init__()
         self.l1 = l1
         self.factorise = factorise
+        self.use_mlh = use_mlh
+        self.group_b_inputs = group_b_inputs or jhbr5.GROUP_B_INPUTS
         self.num_stacks = jhbr5.VALUE_STACKS
         self.a = SparseGroup(jhbr5.GROUP_A_INPUTS, l1, 38, sparse)
-        self.b = SparseGroup(jhbr5.GROUP_B_INPUTS, l1, 130, sparse)
+        self.b = SparseGroup(self.group_b_inputs, l1, 130, sparse)
         # Factorisers for Group A (folded into `a` at export).
         self.p = nn.EmbeddingBag(jhbr5.NUM_SLOTS, l1, mode="sum", include_last_offset=True, sparse=sparse) if factorise else None
         self.kp = nn.EmbeddingBag(jhbr5.KPREL_INPUTS, l1, mode="sum", include_last_offset=True, sparse=sparse,
@@ -90,6 +92,17 @@ class ValueNet(nn.Module):
         self.l4_delta_w = nn.Parameter(torch.zeros(S, 3, jhbr5.VALUE_L3))
         self.l4_delta_b = nn.Parameter(torch.zeros(S, 3))
 
+        if use_mlh:
+            self.mlh_shared = nn.Linear(jhbr5.VALUE_L3, 1)
+            self.mlh_delta_w = nn.Parameter(torch.zeros(S, 1, jhbr5.VALUE_L3))
+            self.mlh_delta_b = nn.Parameter(torch.zeros(S, 1))
+            # Initialize bias near 0.60 (~60 plies remaining) for fast convergence.
+            nn.init.constant_(self.mlh_shared.bias, 0.60)
+        else:
+            self.mlh_shared = None
+            self.mlh_delta_w = None
+            self.mlh_delta_b = None
+
     def group_a(self, idx, off, kp_idx=None):
         acc = self.a(idx, off)
         if self.p is not None:
@@ -99,7 +112,7 @@ class ValueNet(nn.Module):
             acc = acc + self.kp(kp_idx, off)
         return acc
 
-    def forward(self, batch):
+    def forward_with_mlh(self, batch):
         acc_us = self.group_a(batch["a_us_idx"], batch["a_us_off"], batch.get("a_us_kp"))
         acc_them = self.group_a(batch["a_them_idx"], batch["a_them_off"], batch.get("a_them_kp"))
         acc_b = self.b(batch["b_idx"], batch["b_off"])
@@ -117,13 +130,23 @@ class ValueNet(nn.Module):
         w3 = (self.l3_shared.weight.unsqueeze(0) + self.l3_delta_w).reshape(S * jhbr5.VALUE_L3, jhbr5.VALUE_L2)
         b3 = (self.l3_shared.bias.unsqueeze(0) + self.l3_delta_b).reshape(S * jhbr5.VALUE_L3)
         y = F.linear(screlu(x), w3, b3).view(B, S, jhbr5.VALUE_L3)[ar, v_bucket]
+        sy = screlu(y)
 
         w4 = (self.l4_shared.weight.unsqueeze(0) + self.l4_delta_w).reshape(S * 3, jhbr5.VALUE_L3)
         b4 = (self.l4_shared.bias.unsqueeze(0) + self.l4_delta_b).reshape(S * 3)
-        z = F.linear(screlu(y), w4, b4).view(B, S, 3)[ar, v_bucket]
-
+        z = F.linear(sy, w4, b4).view(B, S, 3)[ar, v_bucket]
         z = z + self.pst(batch["b_slot_idx"], batch["b_slot_off"])
-        return z.float()  # logits in order W, D, L
+
+        mlh = None
+        if self.mlh_shared is not None:
+            wm = (self.mlh_shared.weight.unsqueeze(0) + self.mlh_delta_w).reshape(S, jhbr5.VALUE_L3)
+            bm = (self.mlh_shared.bias.unsqueeze(0) + self.mlh_delta_b).reshape(S)
+            mlh = F.linear(sy, wm, bm)[ar, v_bucket].float()
+        return z.float(), mlh
+
+    def forward(self, batch):
+        z, _ = self.forward_with_mlh(batch)
+        return z  # logits in order W, D, L
 
     @torch.no_grad()
     def clip_weights(self):
@@ -169,6 +192,14 @@ class ValueNet(nn.Module):
     def folded_l4(self):
         w = self.l4_shared.weight.detach().unsqueeze(0) + self.l4_delta_w.detach()
         b = self.l4_shared.bias.detach().unsqueeze(0) + self.l4_delta_b.detach()
+        return w, b
+
+    @torch.no_grad()
+    def folded_mlh(self):
+        if self.mlh_shared is None:
+            return None, None
+        w = self.mlh_shared.weight.detach().unsqueeze(0) + self.mlh_delta_w.detach()
+        b = self.mlh_shared.bias.detach().unsqueeze(0) + self.mlh_delta_b.detach()
         return w, b
 
 
@@ -275,6 +306,16 @@ def value_target(batch, lam, scale, offset):
 
 def value_loss(logits, target):
     return -(target * torch.log_softmax(logits.float(), dim=1)).sum(dim=1).mean()
+
+
+def mlh_loss(pred_mlh, plies_left):
+    """Smooth-L1 loss on predicted remaining plies / 100 for records with plies_left > 0.
+    Record convention: plies_left == 0 means unknown/absent; k >= 1 encodes (k - 1) plies left."""
+    mask = plies_left > 0
+    if not mask.any():
+        return pred_mlh.sum() * 0.0
+    target = (plies_left[mask].float() - 1.0).clamp(0.0, 250.0) / 100.0
+    return F.smooth_l1_loss(pred_mlh[mask].float(), target, beta=0.1)
 
 
 def policy_loss(logits, seg, visits, n, temp=1.0, kl=True):

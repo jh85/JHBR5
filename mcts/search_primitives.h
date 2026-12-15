@@ -25,6 +25,9 @@ struct PuctParameters {
   float gini_base = 1.0f;
   float gini_min = 0.25f;
   float gini_max = 2.5f;
+  // Outcome-variance cpuct scaling: when variance_scale > 0, narrows c toward
+  // 2*sqrt(Q*(1-Q)) in lopsided positions (1.0 at Q=0.5, lower near Q=0/1).
+  float variance_scale = 0.0f;
 };
 
 // Outcome from the perspective of the player who traversed an edge. The

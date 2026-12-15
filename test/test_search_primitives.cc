@@ -264,6 +264,60 @@ void TestProvenStatePropagation() {
         parent_forced_draw.IsDraw());
 }
 
+void TestEnteringKingRules() {
+  lczero::ShogiTables::Init();
+  // Black king in camp (rank 1), 10 pieces in camp (8 pawns + 1 gold + 1 rook = 14 pts),
+  // plus 1 rook + 2 bishops (15 pts) in hand => 29 points total (legal piece counts).
+  // CSARule27 (BLACK >= 28): win.
+  // CSARule24 (BLACK >= 31): NOT win (29 < 31).
+  // NoEnteringKing: NOT win.
+  lczero::ShogiBoard b29;
+  b29.SetFromSfen("KPPPPPPPP/R7G/9/9/9/9/9/9/k8 b R2B 1");
+  const auto info29 = b29.ComputeEnteringKingInfo(lczero::BLACK);
+  Check("entering king info counts 10 camp pieces", info29.pieces_in_camp == 10);
+  Check("entering king info counts 29 points", info29.points == 29);
+  Check("CSARule27 allows BLACK declaration at 29 pts",
+        b29.CanDeclareWin(lczero::ShogiBoard::EnteringKingRule::kCsa27));
+  Check("CSARule24 rejects BLACK declaration at 29 pts (< 31)",
+        !b29.CanDeclareWin(lczero::ShogiBoard::EnteringKingRule::kCsa24));
+  Check("NoEnteringKing rejects declaration",
+        !b29.CanDeclareWin(lczero::ShogiBoard::EnteringKingRule::kNone));
+
+  // Add 2 more pawns in hand => 31 points: CSARule24 now allows declaration.
+  lczero::ShogiBoard b31;
+  b31.SetFromSfen("KPPPPPPPP/R7G/9/9/9/9/9/9/k8 b R2B2P 1");
+  Check("CSARule24 allows BLACK declaration at 31 pts",
+        b31.CanDeclareWin(lczero::ShogiBoard::EnteringKingRule::kCsa24));
+}
+
+void TestVarianceScalingNarrowsLopsidedExploration() {
+  // Two visited children: child 0 has slightly higher Q (0.995 vs 0.990)
+  // while child 1 has much higher prior (0.8 vs 0.2). At high variance_scale
+  // near Q=0.99, c narrows enough that Q dominates prior.
+  uct_node_t node;
+  InitNode(&node, 2);
+  node.move_count.store(100);
+  node.win.store(99.2f);
+  node.child[0].nnrate = 0.2f;
+  node.child[0].move_count.store(50);
+  node.child[0].win.store(50.0f * 0.995f);
+  node.child[1].nnrate = 0.8f;
+  node.child[1].move_count.store(50);
+  node.child[1].win.store(50.0f * 0.990f);
+
+  PuctParameters wide;
+  wide.c_init = 1.25f;
+  wide.variance_scale = 0.0f;
+  Check("without variance scaling, high-prior passive move wins at Q=0.99",
+        SelectPuctChild(nullptr, &node, wide) == 1);
+
+  PuctParameters focused = wide;
+  focused.c_init = 0.08f;
+  focused.variance_scale = 0.8f;
+  Check("with variance scaling, higher-Q move wins at Q=0.99",
+        SelectPuctChild(nullptr, &node, focused) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -276,6 +330,8 @@ int main() {
   TestPolicyAwareFpu();
   TestDlshogiExplorationConstant();
   TestProvenStatePropagation();
+  TestEnteringKingRules();
+  TestVarianceScalingNarrowsLopsidedExploration();
 
   std::printf("\n=== Search primitives: %d failed ===\n", failures);
   return failures == 0 ? 0 : 1;

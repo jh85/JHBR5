@@ -57,6 +57,77 @@ float PolicyTemperature(const SearchConfig& cfg, int depth, float q) {
   return std::max(base + (cfg.pst_win_max - base) * t, 0.05f);
 }
 
+// KataGo-style logit score utility: strictly monotonic and anti-symmetric
+// (u(1-q) == 1 - u(q)), uncompressing high-Q saturation and leaving headroom
+// below proven 1.0 wins.
+float RawQToScoreUtility(float q, float w, float scale) {
+  if (w <= 0.0f || scale <= 1.0f) return q;
+  const float qc = std::clamp(q, 1e-4f, 1.0f - 1e-4f);
+  const float logit = std::log(qc / (1.0f - qc));
+  const float wide = 1.0f / (1.0f + std::exp(-logit / scale));
+  return (1.0f - w) * q + w * wide;
+}
+
+// Exact inverse of RawQToScoreUtility for calibrated root cp / resign checks.
+float ScoreUtilityToRawQ(float u, float w, float scale) {
+  if (w <= 0.0f || scale <= 1.0f) return u;
+  if (u <= 0.0f) return 0.0f;
+  if (u >= 1.0f) return 1.0f;
+  float lo = 1e-4f;
+  float hi = 1.0f - 1e-4f;
+  for (int it = 0; it < 20; ++it) {
+    const float mid = 0.5f * (lo + hi);
+    if (RawQToScoreUtility(mid, w, scale) < u) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return 0.5f * (lo + hi);
+}
+
+float EnteringKingThreat(const ShogiBoard::EnteringKingInfo& info,
+                         int win_thresh) {
+  if (!info.king_in_camp) return 0.0f;
+  const int dp = std::max(0, 10 - info.pieces_in_camp);
+  const int ds = std::max(0, win_thresh - info.points);
+  return 1.0f / (1.0f + 0.6f * static_cast<float>(dp) +
+                 0.9f * static_cast<float>(ds));
+}
+
+float ApplyEnteringKingEval(const ShogiBoard& board, float q,
+                            ShogiBoard::EnteringKingRule rule, float weight) {
+  if (rule == ShogiBoard::EnteringKingRule::kNone || weight <= 0.0f) return q;
+  if (!board.KingInEnemyCamp(BLACK) && !board.KingInEnemyCamp(WHITE)) return q;
+
+  const Color us = board.side_to_move();
+  const Color them = ~us;
+  const auto us_ek = board.ComputeEnteringKingInfo(us);
+  const auto them_ek = board.ComputeEnteringKingInfo(them);
+  const int us_wt = (rule == ShogiBoard::EnteringKingRule::kCsa24)
+                        ? 31
+                        : (us == BLACK ? 28 : 27);
+  const int them_wt = (rule == ShogiBoard::EnteringKingRule::kCsa24)
+                          ? 31
+                          : (them == BLACK ? 28 : 27);
+  const float delta =
+      weight * (EnteringKingThreat(us_ek, us_wt) -
+                EnteringKingThreat(them_ek, them_wt));
+  const float qc = std::clamp(q, 1e-4f, 1.0f - 1e-4f);
+  const float logit = std::log(qc / (1.0f - qc)) + delta;
+  float q_adj = 1.0f / (1.0f + std::exp(-logit));
+
+  // Under CSARule24, if both sides are in the 24..30 mutual draw zone with
+  // 10+ camp pieces, pull smoothly toward 0.5.
+  if (rule == ShogiBoard::EnteringKingRule::kCsa24 && us_ek.king_in_camp &&
+      them_ek.king_in_camp && us_ek.pieces_in_camp >= 10 &&
+      them_ek.pieces_in_camp >= 10 && us_ek.points >= 24 &&
+      them_ek.points >= 24 && us_ek.points < 31 && them_ek.points < 31) {
+    q_adj = 0.5f * q_adj + 0.25f;
+  }
+  return q_adj;
+}
+
 }  // namespace
 
 struct visitor_t {
@@ -91,7 +162,7 @@ class UCTSearcher {
   PlayoutStatus UctSearch(ShogiBoard* board, child_node_t* parent,
                           uct_node_t* current, visitor_t& visitor, int depth);
   unsigned SelectMaxUcbChild(child_node_t* parent, uct_node_t* current);
-  float EvaluateLeaf(const ShogiBoard& board);
+  float EvaluateLeaf(const ShogiBoard& board, float* raw_q_out = nullptr);
   void UpdateButterfly(const visitor_t& visitor, float leaf_edge_value);
 
   Search* owner_;
@@ -414,14 +485,16 @@ unsigned UCTSearcher::SelectMaxUcbChild(child_node_t* parent,
       is_root ? cfg.fpu_policy_scale_root : cfg.fpu_policy_scale;
   params.gini_scale = is_root ? cfg.gini_scale_root : cfg.gini_scale;
   params.gini_base = is_root ? cfg.gini_base_root : cfg.gini_base;
+  params.variance_scale = cfg.cpuct_variance_scale;
   return SelectPuctChild(parent, current, params);
 }
 
-float UCTSearcher::EvaluateLeaf(const ShogiBoard& board) {
+float UCTSearcher::EvaluateLeaf(const ShogiBoard& board, float* raw_q_out) {
   const auto& cfg = owner_->config_;
-  float win = 0.0f, draw = 0.0f;
+  float raw_q = 0.5f;
+  float mlh_slot = 1.0f;  // 1.0f sentinel == no MLH head in net
   const uint64_t key = board.Hash();
-  if (!owner_->eval_cache_.Probe(key, &win, &draw)) {
+  if (!owner_->eval_cache_.Probe(key, &raw_q, &mlh_slot)) {
     jhbr5::nnue::Wdl wdl = evaluator_.Evaluate(board);
     owner_->evals_.fetch_add(1, std::memory_order_relaxed);
     if (cfg.draw_scale != 0.0f || cfg.draw_quadratic != 0.0f) {
@@ -433,11 +506,27 @@ float UCTSearcher::EvaluateLeaf(const ShogiBoard& board) {
       wdl.draw = (wdl.draw + adj) / sum;
       wdl.loss /= sum;
     }
-    win = wdl.win;
-    draw = wdl.draw;
-    owner_->eval_cache_.Store(key, win, draw);
+    raw_q = wdl.win + 0.5f * wdl.draw;
+    // Pack moves_left in [0, 250] plies into [0, 0.999] so 1.0f remains the
+    // "no MLH" sentinel inside the existing 64-bit EvalCache entry.
+    mlh_slot = wdl.moves_left >= 0.0f
+                   ? std::clamp(wdl.moves_left / 250.0f, 0.0f, 0.999f)
+                   : 1.0f;
+    owner_->eval_cache_.Store(key, raw_q, mlh_slot);
   }
-  return win + 0.5f * draw;
+  if (raw_q_out) *raw_q_out = raw_q;
+  float q = ApplyEnteringKingEval(
+      board, raw_q, cfg.entering_king_rule, cfg.entering_king_eval_weight);
+  if (cfg.mlh_weight > 0.0f && mlh_slot < 0.9995f) {
+    const float mlh_plies = mlh_slot * 250.0f;
+    const float qs = 2.0f * q - 1.0f;
+    const float q3 = qs * qs * qs;
+    const float m_diff = (cfg.mlh_ref_plies - mlh_plies) / 100.0f;
+    const float bonus = std::clamp(cfg.mlh_weight * q3 * m_diff, -0.04f, 0.04f);
+    q = std::clamp(q + bonus, 0.0005f, 0.9995f);
+  }
+  return RawQToScoreUtility(q, cfg.score_utility_weight,
+                            cfg.score_utility_scale);
 }
 
 void UCTSearcher::ComputePriors(const ShogiBoard& board, uct_node_t* node,
@@ -507,7 +596,7 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
                             &visitor.terminal_value)) {
     return PlayoutStatus::kTerminal;
   }
-  if (board->CanDeclareWin()) {
+  if (board->CanDeclareWin(cfg.entering_king_rule)) {
     visitor.terminal_value = ResolveTerminalEdge(parent, EdgeOutcome::kLoss);
     return PlayoutStatus::kTerminal;
   }
@@ -554,7 +643,15 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
         visitor.terminal_value = ResolveTerminalEdge(parent, EdgeOutcome::kWin);
         return PlayoutStatus::kTerminal;
       }
-      visitor.value_win = EvaluateLeaf(*board);
+      float raw_q = 0.5f;
+      visitor.value_win = EvaluateLeaf(*board, &raw_q);
+      if (cfg.winning_leaf_mate_depth > cfg.leaf_mate_depth &&
+          raw_q >= cfg.winning_leaf_mate_q &&
+          jhbr2::shallow_mate::HasMateWithin(*board,
+                                             cfg.winning_leaf_mate_depth)) {
+        visitor.terminal_value = ResolveTerminalEdge(parent, EdgeOutcome::kLoss);
+        return PlayoutStatus::kTerminal;
+      }
       current->SetEvaled();
       return PlayoutStatus::kEvaluated;
     }
@@ -672,6 +769,8 @@ int Search::QToCentipawns(float win_rate) const {
     jhbr2::nn_diagnostics::LogOnce("cp_conversion", details.str());
     return 0;
   }
+  win_rate = ScoreUtilityToRawQ(win_rate, config_.score_utility_weight,
+                                config_.score_utility_scale);
   win_rate = std::clamp(win_rate, 0.001f, 0.999f);
   return static_cast<int>(-std::log(1.0f / win_rate - 1.0f) * 756.0f);
 }
@@ -768,9 +867,12 @@ SearchResult Search::BuildResult() const {
             << child.win.load(std::memory_order_acquire);
     jhbr2::nn_diagnostics::LogOnce("build_result", details.str());
   }
-  if (safe_wp < config_.resign_threshold) result.best_move = Move();
+  const float resign_q =
+      ScoreUtilityToRawQ(safe_wp, config_.score_utility_weight,
+                         config_.score_utility_scale);
+  if (resign_q < config_.resign_threshold) result.best_move = Move();
   result.score_cp = QToCentipawns(safe_wp);
-  result.root_q = safe_wp;
+  result.root_q = resign_q;
   result.pv = GetPV();
   result.root_visits.reserve(root_->child_num);
   for (int i = 0; i < root_->child_num; ++i) {

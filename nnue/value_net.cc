@@ -15,8 +15,13 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
     *err = path + ": not a value network";
     return false;
   }
-  if (h.feature_set_id != FeatureSetId() &&
-      h.feature_set_id != ValueFeatureSetId()) {
+  if (h.feature_set_id == FeatureSetId() ||
+      h.feature_set_id == ValueFeatureSetId()) {
+    has_ek_features_ = true;
+  } else if (h.feature_set_id == ValueFeatureSetIdFS3() ||
+             h.feature_set_id == PolicyFeatureSetId()) {
+    has_ek_features_ = false;
+  } else {
     *err = path + ": feature set id mismatch (net was trained for a different mapping)";
     return false;
   }
@@ -31,9 +36,11 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
   const auto L1 = static_cast<uint64_t>(l1_);
   const uint64_t half3 = 3 * L1 / 2;
   const uint64_t S = static_cast<uint64_t>(kValueStacks);
+  const uint64_t b_rows = static_cast<uint64_t>(
+      has_ek_features_ ? kGroupBInputs : kGroupBInputsFS3);
   a_w = file_.TensorAs<int8_t>("a_w", DType::kI8, {kGroupAInputs, L1}, err);
   a_b = file_.TensorAs<int16_t>("a_b", DType::kI16, {L1}, err);
-  b_w = file_.TensorAs<int8_t>("b_w", DType::kI8, {kGroupBInputs, L1}, err);
+  b_w = file_.TensorAs<int8_t>("b_w", DType::kI8, {b_rows, L1}, err);
   b_b = file_.TensorAs<int16_t>("b_b", DType::kI16, {L1}, err);
   l2_w = file_.TensorAs<int16_t>("l2_w", DType::kI16, {S, kValueL2, half3}, err);
   l2_b = file_.TensorAs<int16_t>("l2_b", DType::kI16, {S, kValueL2}, err);
@@ -42,6 +49,15 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
   l4_w = file_.TensorAs<float>("l4_w", DType::kF32, {S, 3, kValueL3}, err);
   l4_b = file_.TensorAs<float>("l4_b", DType::kF32, {S, 3}, err);
   pst = file_.TensorAs<int16_t>("pst", DType::kI16, {kNumSlots, 3}, err);
+  has_mlh_ = false;
+  mlh_w = nullptr;
+  mlh_b = nullptr;
+  if (file_.HasTensor("mlh_w")) {
+    mlh_w = file_.TensorAs<float>("mlh_w", DType::kF32, {S, 1, kValueL3}, err);
+    mlh_b = file_.TensorAs<float>("mlh_b", DType::kF32, {S, 1}, err);
+    if (!mlh_w || !mlh_b) return false;
+    has_mlh_ = true;
+  }
   return a_w && a_b && b_w && b_b && l2_w && l2_b && l3_w && l3_b && l4_w &&
          l4_b && pst;
 }
@@ -98,7 +114,7 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   const int16_t* acc_us = RefreshFrame(board, stm);
   const int16_t* acc_them = RefreshFrame(board, ~stm);
 
-  const int n_slots = GroupBFeatures(board, &feats_b_);
+  const int n_slots = GroupBFeatures(board, &feats_b_, net_->has_ek_features());
   const size_t stride = static_cast<size_t>(l1_);
   for (int i = 0; i < feats_b_.n; ++i) simd::Prefetch(net_->b_w + feats_b_.idx[i] * stride);
   int16_t* acc_b = acc_b_.data();
@@ -166,6 +182,12 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   out.win = e0 * inv;
   out.draw = e1 * inv;
   out.loss = e2 * inv;
+  if (net_->has_mlh()) {
+    const float* mw = net_->mlh_w + static_cast<size_t>(stack) * kValueL3;
+    float ms = net_->mlh_b[stack];
+    for (int j = 0; j < kValueL3; ++j) ms += mw[j] * sy[j];
+    out.moves_left = std::clamp(ms, 0.0f, 3.0f) * 100.0f;
+  }
   return out;
 }
 

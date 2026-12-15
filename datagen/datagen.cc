@@ -301,6 +301,7 @@ class Worker {
     }
 
     // Write the game.
+    const int final_ply = board.ply() + 1;
     std::vector<data::Record> records;
     records.reserve(game.size());
     for (const PositionRecord& p : game) {
@@ -318,6 +319,11 @@ class Worker {
                                  : static_cast<int8_t>(outcome * sign);
       r.head.flags = data::kSelfPlay | (no_resign ? 0 : data::kResignAdjudicated) |
                      (p.is_offpv ? static_cast<uint8_t>(32) : static_cast<uint8_t>(0));
+      // Store remaining plies + 1 in reserved (0 = unknown/off-pv).
+      r.head.reserved = p.is_offpv
+                            ? static_cast<uint16_t>(0)
+                            : static_cast<uint16_t>(
+                                  std::clamp(final_ply - p.ply + 1, 1, 65535));
       int max_v = 0;
       for (const auto& [m, v] : p.dist) max_v = std::max(max_v, v);
       for (const auto& [m, v] : p.dist) {

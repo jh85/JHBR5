@@ -19,10 +19,12 @@ class ValueNet {
 
   int l1() const { return l1_; }
   int qb() const { return qb_; }
+  bool has_ek_features() const { return has_ek_features_; }
+  bool has_mlh() const { return has_mlh_; }
 
   const int8_t* a_w = nullptr;    // [kGroupAInputs][l1]
   const int16_t* a_b = nullptr;   // [l1]
-  const int8_t* b_w = nullptr;    // [kGroupBInputs][l1]
+  const int8_t* b_w = nullptr;    // [kGroupBInputs or kGroupBInputsFS3][l1]
   const int16_t* b_b = nullptr;   // [l1]
   const int16_t* l2_w = nullptr;  // [kValueStacks][kValueL2][3 * l1 / 2]
   const int16_t* l2_b = nullptr;  // [kValueStacks][kValueL2]
@@ -30,12 +32,16 @@ class ValueNet {
   const float* l3_b = nullptr;    // [kValueStacks][kValueL3]
   const float* l4_w = nullptr;    // [kValueStacks][3][kValueL3]
   const float* l4_b = nullptr;    // [kValueStacks][3]
+  const float* mlh_w = nullptr;   // optional [kValueStacks][1][kValueL3]
+  const float* mlh_b = nullptr;   // optional [kValueStacks][1]
   const int16_t* pst = nullptr;   // [kNumSlots][3]
 
  private:
   NetFile file_;
   int l1_ = 0;
   int qb_ = 0;
+  bool has_ek_features_ = true;
+  bool has_mlh_ = false;
 };
 
 // Per-thread state: finny caches for the two frames plus work buffers.

@@ -27,7 +27,7 @@ def quantize_value(model, qb):
     l2_w, l2_b = model.folded_l2()
     l3_w, l3_b = model.folded_l3()
     l4_w, l4_b = model.folded_l4()
-    return {
+    out = {
         "a_w": _q(a_w, QA, np.int8, -127, 127),
         "a_b": _q(model.a.bias, QA, np.int16, -32767, 32767),
         "b_w": _q(model.b.emb.weight, QA, np.int8, -127, 127),
@@ -40,6 +40,11 @@ def quantize_value(model, qb):
         "l4_b": l4_b.cpu().numpy().astype(np.float32).reshape(S, 3),
         "pst": _q(model.pst.weight, Q_PST, np.int16, -32767, 32767),
     }
+    if getattr(model, "use_mlh", False):
+        mlh_w, mlh_b = model.folded_mlh()
+        out["mlh_w"] = mlh_w.cpu().numpy().astype(np.float32).reshape(S, 1, jhbr5.VALUE_L3)
+        out["mlh_b"] = mlh_b.cpu().numpy().astype(np.float32).reshape(S, 1)
+    return out
 
 
 def quantize_policy(model):

@@ -220,17 +220,30 @@ class ShogiBoard {
 
   // --- Entering-king declaration (入玉宣言) ---
 
+  // Entering-king rule (USI EnteringKingRule).
+  enum class EnteringKingRule : uint8_t {
+    kNone = 0,   // NoEnteringKing
+    kCsa27 = 1,  // CSARule27 (BLACK >= 28, WHITE >= 27)
+    kCsa24 = 2,  // CSARule24 (win >= 31, mutual 24-30 draw)
+  };
+
   // Check if the side to move can declare a win by entering king.
-  // Implements CSA 27-point rule:
+  // Implements CSA 27-point / 24-point rules:
   //   (1) Side to move's turn (implicit)
   //   (2) King is in opponent's camp (last 3 ranks)
-  //   (3) Points >= 28 (BLACK) or >= 27 (WHITE)
+  //   (3) Points >= 28 (BLACK) or >= 27 (WHITE) for CSARule27;
+  //       >= 31 (both sides) for CSARule24
   //       Major pieces (R,B,+R,+B) = 5 pts, others = 1 pt
   //       Counted: hand pieces + pieces in opponent's camp
   //   (4) 10+ pieces (excluding king) in opponent's camp
   //   (5) King is not in check
   //   (6) Time remaining (not checked here — engine-level concern)
-  bool CanDeclareWin() const;
+  bool CanDeclareWin(EnteringKingRule rule = EnteringKingRule::kCsa27) const;
+
+  // Fast check whether `c`'s king is in the opponent's camp (last 3 ranks).
+  bool KingInEnemyCamp(Color c) const {
+    return ShogiTables::PromotionZoneBB[c].Test(king_sq_[c]);
+  }
 
   // Compute entering-king point and piece counts for a given color.
   // Used for both declaration checking and NN input features.

@@ -26,7 +26,10 @@ DEFAULT_CALIB = [
 def load_checkpoint(path):
     ck = torch.load(path, map_location="cpu")
     if ck["net"] == "value":
-        model = ValueNet(ck["l1"], factorise=ck.get("factorise", True))
+        b_rows = ck["state_dict"]["b.emb.weight"].shape[0]
+        use_mlh = ck.get("use_mlh", "mlh_shared.weight" in ck["state_dict"])
+        model = ValueNet(ck["l1"], factorise=ck.get("factorise", True),
+                         use_mlh=use_mlh, group_b_inputs=b_rows)
     else:
         model = PolicyNet(ck["l1"], see=ck.get("see", True), factorise=ck.get("factorise", True))
     model.load_state_dict(ck["state_dict"])

@@ -35,6 +35,19 @@ def eval_suite(model, rec_path, wdl_lambda=0.85, by_phase=False, max_pos=50000):
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
         for b in ds:
             bg = {k: (v.cuda(non_blocking=True) if torch.is_tensor(v) else v) for k, v in b.items()}
+            # Allow evaluating legacy FS3 checkpoints (group_b_inputs=266772) on FS4 batches.
+            if model.group_b_inputs < int(bg["b_idx"].max().item() + 1 if bg["b_idx"].numel() else 0):
+                b_idx = b["b_idx"]
+                b_off = b["b_off"]
+                keep = b_idx < model.group_b_inputs
+                new_idx = b_idx[keep]
+                counts = torch.zeros(b["n"], dtype=torch.long)
+                seg = torch.repeat_interleave(torch.arange(b["n"]), b_off[1:] - b_off[:-1])
+                counts.index_add_(0, seg[keep], torch.ones(int(keep.sum().item()), dtype=torch.long))
+                new_off = torch.zeros(b["n"] + 1, dtype=torch.long)
+                new_off[1:] = counts.cumsum(0)
+                bg["b_idx"] = new_idx.cuda(non_blocking=True)
+                bg["b_off"] = new_off.cuda(non_blocking=True)
             n = bg["n"]
             if seen + n > max_pos:
                 break
@@ -80,9 +93,46 @@ def eval_suite(model, rec_path, wdl_lambda=0.85, by_phase=False, max_pos=50000):
     return out
 
 
+def eval_mlh(model, rec_path, max_pos=50000):
+    if not getattr(model, "use_mlh", False) or not os.path.exists(rec_path):
+        return None
+    ds = RecordDataset(
+        [rec_path], 8192, 8192, 1, require_dist=False, see=True, loop=False, move_fallback=False
+    )
+    n_tot = 0
+    ae = 0.0
+    ae_end = 0.0
+    n_end = 0
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        for b in ds:
+            if n_tot >= max_pos:
+                break
+            bg = {k: (v.cuda(non_blocking=True) if torch.is_tensor(v) else v) for k, v in b.items()}
+            _, pred_mlh = model.forward_with_mlh(bg)
+            pl = bg["plies_left"]
+            mask = pl > 0
+            if not mask.any():
+                continue
+            pred_plies = pred_mlh[mask].float().clamp(0.0, 3.0) * 100.0
+            true_plies = (pl[mask].float() - 1.0).clamp(0.0, 250.0)
+            diff = (pred_plies - true_plies).abs()
+            n_tot += int(mask.sum().item())
+            ae += float(diff.sum().item())
+            end_m = true_plies <= 40.0
+            if end_m.any():
+                n_end += int(end_m.sum().item())
+                ae_end += float(diff[end_m].sum().item())
+    if n_tot == 0:
+        return None
+    return {"n": n_tot, "mae_plies": ae / n_tot, "end40_mae_plies": ae_end / max(1, n_end)}
+
+
 def eval_ckpt(ckpt_path, data_dir, wdl_lambda):
     ck = torch.load(ckpt_path, map_location="cpu")
-    m = ValueNet(ck["l1"], factorise=ck.get("factorise", True)).cuda().eval()
+    b_rows = ck["state_dict"]["b.emb.weight"].shape[0]
+    use_mlh = ck.get("use_mlh", "mlh_shared.weight" in ck["state_dict"])
+    m = ValueNet(ck["l1"], factorise=ck.get("factorise", True),
+                 use_mlh=use_mlh, group_b_inputs=b_rows).cuda().eval()
     m.load_state_dict(ck["state_dict"])
     res = {}
     res["suisho_1ply"] = eval_suite(
@@ -97,6 +147,11 @@ def eval_ckpt(ckpt_path, data_dir, wdl_lambda):
     res["perturb_2ply"] = eval_suite(
         m, os.path.join(data_dir, "val_perturb_2ply.rec"), wdl_lambda=wdl_lambda, by_phase=False
     )
+    ek_path = "/home/ei/Downloads/shogi/data/fs4/val_entering_king_fuka.rec"
+    if os.path.exists(ek_path):
+        res["entering_king"] = eval_suite(m, ek_path, wdl_lambda=wdl_lambda, by_phase=False)
+    mlh_path = "/home/ei/Downloads/shogi/data/fs4/val_mlh_fuka.rec"
+    res["mlh"] = eval_mlh(m, mlh_path)
     return res
 
 
@@ -123,6 +178,8 @@ def main():
         ("perturb_1ply/all", b["perturb_1ply"]["all"], c["perturb_1ply"]["all"]),
         ("perturb_2ply/all", b["perturb_2ply"]["all"], c["perturb_2ply"]["all"]),
     ]
+    if "entering_king" in b and "entering_king" in c:
+        rows.append(("entering_king/all", b["entering_king"]["all"], c["entering_king"]["all"]))
 
     print(f"=== MULTI-PHASE GATE (wdl_lambda={args.wdl_lambda}) ===")
     print(f"Baseline : {args.baseline}")
@@ -137,6 +194,9 @@ def main():
             f"{name:24s} | {bd['ce']:7.4f} {cd['ce']:7.4f} {cd['ce']-bd['ce']:+7.4f} | "
             f"{bd['mae']:8.4f} {cd['mae']:8.4f} {cd['mae']-bd['mae']:+7.4f} | {cd['bias']:+8.4f}"
         )
+    if c.get("mlh"):
+        ml = c["mlh"]
+        print(f"\nCandidate MLH (n={ml['n']:,}): all MAE = {ml['mae_plies']:.2f} plies | endgame(<=40) MAE = {ml['end40_mae_plies']:.2f} plies")
 
     checks = [
         ("opening MAE <= threshold", c["suisho_1ply"]["opening"]["mae"] <= args.max_open_mae),

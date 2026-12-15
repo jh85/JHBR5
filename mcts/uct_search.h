@@ -66,6 +66,29 @@ struct SearchConfig {
   int threads = 1;
   int max_moves_to_draw = 100000;
   int leaf_mate_depth = 1;
+  // Selective deeper leaf mate search when a fresh leaf evaluates heavily
+  // winning (raw Q >= winning_leaf_mate_q). 0 = disabled.
+  int winning_leaf_mate_depth = 0;
+  float winning_leaf_mate_q = 0.90f;
+
+  // Entering-king declaration rule and optional leaf declaration-race shaping.
+  lczero::ShogiBoard::EnteringKingRule entering_king_rule =
+      lczero::ShogiBoard::EnteringKingRule::kCsa27;
+  float entering_king_eval_weight = 0.0f;
+
+  // KataGo-style logit score utility: blends Q with a wider sigmoid
+  // (1-w)*Q + w*sigmoid(logit(Q)/scale) to prevent high-Q saturation and keep
+  // headroom below proven 1.0 wins. 0 = disabled.
+  float score_utility_weight = 0.0f;
+  float score_utility_scale = 3.5f;
+
+  // Outcome-variance cpuct narrowing in lopsided positions. 0 = disabled.
+  float cpuct_variance_scale = 0.0f;
+
+  // Lc0-style Moves-Left Head utility shaping (active when loaded ValueNet
+  // provides an MLH head and mlh_weight > 0).
+  float mlh_weight = 0.0f;
+  float mlh_ref_plies = 60.0f;
 
   // Before returning a move, reject root candidates that let the opponent
   // force mate within this many plies.

@@ -75,6 +75,13 @@ unsigned SelectPuctChild(child_node_t* parent, uct_node_t* current,
                                   params.gini_min, params.gini_max);
     c *= mult;
   }
+  if (params.variance_scale > 0.0f && sum > 0) {
+    const float mean_q = std::clamp(sum_win / static_cast<float>(sum), 0.0f, 1.0f);
+    const float v_factor = 2.0f * std::sqrt(mean_q * (1.0f - mean_q));
+    const float v_mult =
+        std::max(0.40f, 1.0f - params.variance_scale * (1.0f - v_factor));
+    c *= v_mult;
+  }
   const float visited = std::clamp(
       current->visited_nnrate.load(std::memory_order_acquire), 0.0f, 1.0f);
   const float fpu = params.fpu_reduction * std::sqrt(visited);

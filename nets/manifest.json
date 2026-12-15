@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-14T20:07:39.533282+00:00",
-  "architecture": "JHBR5-FS3-W/MB3 (ValueNet: mirrored 45 king buckets, 8 phase stacks, l1=1024, widened MLP head l2=32/l3=64, 1,132 FS3 non-king-defended king-attack/count/checker/5x5-ray/pin features + bounded BNS root-mate guard; PolicyNet: FS3 11,441 features l1=4096 + MB3 48,668 drop-zone-enriched SEE buckets)",
+  "updated_utc": "2026-12-15T12:54:15.516939+00:00",
+  "architecture": "JHBR5-FS4/MB3 (ValueNet: mirrored 45 king buckets, 8 phase stacks, l1=1024, widened MLP head l2=32/l3=64 + Moves-Left Head, 1,132 FS3 king-attack features + 88 FS4 rule-agnostic entering-king features + bounded BNS root-mate guard + USI EnteringKingRule CSARule27/CSARule24/NoEnteringKing; PolicyNet: FS3 11,441 features l1=4096 + MB3 48,668 drop-zone-enriched SEE buckets)",
   "active_best": {
-    "generation": "fs3w_v3_pfs3v2",
-    "value_net": "nets/best/value.nn",
-    "value_source": "fs3_v3",
-    "value_sha256": "81f6467bd99ca4a57c5de12a9df1860a5508954d4561322f6ab51ff59185329a",
+    "generation": "fs4_v2_pfs3v2",
+    "value_net": "nets/value.nn",
+    "value_source": "fs4_v2",
+    "value_sha256": "68f16299408ff3cd5bac9ca9c76990276c4434e802f6e23cd501189468f6e447",
     "policy_net": "nets/best/policy.nn",
     "policy_source": "policy_fs3_v2p",
     "policy_sha256": "5730ad2da3c7fa3a8b9aaf096bc785908886635dfe5186923b728a2190889aab"
@@ -2330,6 +2330,97 @@
         ]
       },
       "promoted": false
+    },
+    {
+      "id": "fs4_v1",
+      "stage": "Ablation (rejected): FS4 (88 rule-agnostic entering-king features + MLH) on 70.2M Suisho/FukauraOu without gen1..gen6 on-policy self-play (covariate shift +0.0962 CE on gen5 self-play)",
+      "value_net": "data/runs/fs4_v1/value.nn",
+      "value_sha256": "f3f4825d00535799af7b7d459d5bf863089b5ca1c95252dc6165d15997b5a9b4",
+      "sprt_vs_fs3_v3_1t_200ms": {
+        "pairs": 32,
+        "wdl_b": [
+          20,
+          1,
+          43
+        ],
+        "score": 0.3203,
+        "elo": -130.69,
+        "llr": -3.582,
+        "result": "H0"
+      },
+      "promoted": false
+    },
+    {
+      "id": "fs4_v2",
+      "stage": "Promoted FS4 + MLH ValueNet: 75.8M balanced Fisher-Yates shards (meanQ=0.5020, 1.00 epoch, wdl_lambda=0.85, mlh_weight=0.03) including 7.73M gen1..gen6 on-policy self-play + off-PV DAgger, 2.04M FukauraOu WCSC35 entering-king, 11.3M perturbations/2-ply endgames, and 24.4M exact plies_left labels",
+      "value_net": "nets/value.nn",
+      "value_sha256": "68f16299408ff3cd5bac9ca9c76990276c4434e802f6e23cd501189468f6e447",
+      "policy_net": "nets/policy.nn",
+      "policy_sha256": "5730ad2da3c7fa3a8b9aaf096bc785908886635dfe5186923b728a2190889aab",
+      "phase_gate": {
+        "pass": true,
+        "suisho_1ply_all_ce": 0.681,
+        "suisho_1ply_opening_ce": 1.032,
+        "suisho_1ply_middlegame_ce": 0.9452,
+        "suisho_1ply_endgame_ce": 0.4745,
+        "suisho_2ply_all_ce": 0.6372,
+        "perturb_1ply_all_ce": 0.4574,
+        "perturb_2ply_all_ce": 0.4602,
+        "entering_king_all_ce": 0.3307,
+        "entering_king_all_mae": 0.054,
+        "mlh_all_mae_plies": 21.24,
+        "mlh_end40_mae_plies": 15.29
+      },
+      "sprt_vs_fs3_v3_1t_200ms": {
+        "pairs": 32,
+        "wdl_b": [
+          45,
+          2,
+          17
+        ],
+        "score": 0.7188,
+        "elo": 162.99,
+        "elo_ci95": [
+          88.73,
+          254.75
+        ],
+        "pentanomial": [
+          1,
+          0,
+          15,
+          2,
+          14
+        ],
+        "llr": 3.151,
+        "result": "H1"
+      },
+      "confirm_vs_fs3_v3_4t_200ms": {
+        "pairs": 48,
+        "wdl_b": [
+          58,
+          1,
+          37
+        ],
+        "score": 0.6094,
+        "elo": 77.2,
+        "elo_ci95": [
+          5.1,
+          147.7
+        ],
+        "los": 0.982
+      },
+      "ext_fuka150_8t_200ms": {
+        "pairs": 32,
+        "wdl_b": [
+          12,
+          1,
+          51
+        ],
+        "score": 0.1953,
+        "elo": -246.0,
+        "note": "FukauraOu averaged 744 vs 621 nodes via deeper tree reuse on longer games; monitor on Floodgate"
+      },
+      "promoted": true
     }
   ],
   "search_tuning": {

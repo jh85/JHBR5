@@ -265,6 +265,15 @@ void USIEngine::CmdUsi() {
   Send("option name InfoIntervalMs type spin default 1000 min 100 max 10000");
   Send("option name LeafMateMode type combo default shallow var off var shallow");
   Send("option name LeafMateDepth type spin default 1 min 0 max 7");
+  Send("option name WinningLeafMateDepth type spin default 0 min 0 max 7");
+  Send("option name WinningLeafMateQ type string default 0.90");
+  Send("option name EnteringKingRule type combo default CSARule27 var CSARule27 var CSARule24 var NoEnteringKing");
+  Send("option name EnteringKingEvalWeight type string default 0.0");
+  Send("option name ScoreUtilityWeight type string default 0.0");
+  Send("option name ScoreUtilityScale type string default 3.5");
+  Send("option name CpuctVarianceScale type string default 0.0");
+  Send("option name MlhWeight type string default 0.0");
+  Send("option name MlhRefPlies type string default 60.0");
   Send("option name RootMateDepth type spin default 7 min 0 max 7");
   Send("option name MaxMovesToDraw type spin default 100000 min 1 max 100000");
   Send("option name MaxMoveTime type spin default 0 min 0 max 300000");
@@ -553,6 +562,58 @@ void USIEngine::RegisterOptionParsers() {
         return OptionSetResult::kSetAndLog;
       };
 
+  option_parsers_["winningleafmatedepth"] =
+      [this, reset_search](const std::string& /*name*/,
+                           const std::string& value) {
+        int depth = std::clamp(ParseInt(value), 0, 7);
+        if (depth > 0 && depth % 2 == 0) --depth;
+        search_config_.winning_leaf_mate_depth = depth;
+        reset_search();
+        return OptionSetResult::kSetAndLog;
+      };
+
+  option_parsers_["winningleafmateq"] =
+      float_option(&dlshogi_mcts::SearchConfig::winning_leaf_mate_q, 0.5f, 1.0f);
+
+  option_parsers_["enteringkingrule"] =
+      [this, reset_search](const std::string& /*name*/,
+                           const std::string& value) {
+        const std::string v = ToLower(value);
+        if (v == "csarule27" || v == "csarule27h" || v == "27") {
+          search_config_.entering_king_rule =
+              lczero::ShogiBoard::EnteringKingRule::kCsa27;
+        } else if (v == "csarule24" || v == "csarule24h" || v == "24") {
+          search_config_.entering_king_rule =
+              lczero::ShogiBoard::EnteringKingRule::kCsa24;
+        } else if (v == "noenteringking" || v == "none" || v == "off") {
+          search_config_.entering_king_rule =
+              lczero::ShogiBoard::EnteringKingRule::kNone;
+        } else {
+          Log("Ignored unsupported EnteringKingRule value: " + value);
+          return OptionSetResult::kAlreadyLogged;
+        }
+        reset_search();
+        return OptionSetResult::kSetAndLog;
+      };
+
+  option_parsers_["enteringkingevalweight"] =
+      float_option(&dlshogi_mcts::SearchConfig::entering_king_eval_weight, 0.0f, 15.0f);
+
+  option_parsers_["scoreutilityweight"] =
+      float_option(&dlshogi_mcts::SearchConfig::score_utility_weight, 0.0f, 0.5f);
+
+  option_parsers_["scoreutilityscale"] =
+      float_option(&dlshogi_mcts::SearchConfig::score_utility_scale, 1.0f, 10.0f);
+
+  option_parsers_["cpuctvariancescale"] =
+      float_option(&dlshogi_mcts::SearchConfig::cpuct_variance_scale, 0.0f, 1.0f);
+
+  option_parsers_["mlhweight"] =
+      float_option(&dlshogi_mcts::SearchConfig::mlh_weight, 0.0f, 0.25f);
+
+  option_parsers_["mlhrefplies"] =
+      float_option(&dlshogi_mcts::SearchConfig::mlh_ref_plies, 10.0f, 200.0f);
+
   option_parsers_["rootmatedepth"] =
       [this, reset_search](const std::string& /*name*/,
                            const std::string& value) {
@@ -827,7 +888,7 @@ USIEngine::GoParameters USIEngine::ParseGoParameters(
 
 std::optional<std::string> USIEngine::ProbeOpeningBook() {
   // Check entering-king declaration.
-  if (board_.CanDeclareWin()) {
+  if (board_.CanDeclareWin(search_config_.entering_king_rule)) {
     return std::string("win");
   }
 

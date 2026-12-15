@@ -104,6 +104,13 @@ bool NetFile::Load(const std::string& path, std::string* err) {
   return true;
 }
 
+bool NetFile::HasTensor(const char* name) const {
+  for (const TensorDesc& d : descs_) {
+    if (std::strncmp(d.name, name, sizeof(d.name)) == 0) return true;
+  }
+  return false;
+}
+
 const void* NetFile::Tensor(const char* name, DType dtype,
                             std::vector<uint64_t> shape, std::string* err) const {
   for (const TensorDesc& d : descs_) {

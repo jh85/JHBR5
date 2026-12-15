@@ -109,8 +109,21 @@ constexpr int kKingZoneInputs =
     kKingZoneEscapeInputs + kKingZoneCheckInputs + kKingZoneCheckerProfInputs +
     kKingZoneDropRingInputs + kKingZoneCheckDropInputs +
     kKingZoneOuterRingInputs + kKingZoneOpenRayInputs + kKingZonePinnedInputs;  // 1132
-constexpr int kGroupBInputs = kKingZoneOff + kKingZoneInputs;       // 266,772
-constexpr int kMaxActiveB = 768;        // 38 slots + threat pairs + FS3 king-attack features
+constexpr int kGroupBInputsFS3 = kKingZoneOff + kKingZoneInputs;                // 266,772
+
+// Rule-agnostic entering-king features (JHBR5-FS4, ValueNet Group B):
+// Per side (0 = stm, 1 = opp):
+//   0      : king_in_camp (1)
+//   1      : king_rank_4 — one rank outside enemy camp (1)
+//   2..13  : pieces_in_camp thermometer >= 1..12 (12)
+//   14..38 : raw entering-king points thermometer >= 10..34 (25; resolves 24, 27, 28, 31+)
+//   39..43 : king_in_camp interactions (pcs>=10, pts>=24, pts>=27, pts>=28, pts>=31) (5)
+// Plus 0 asymmetric bits so Group B stays strictly BLACK/WHITE flip-invariant.
+constexpr int kEnteringKingOff = kGroupBInputsFS3;                              // 266,772
+constexpr int kEnteringKingPerSide = 1 + 1 + 12 + 25 + 5;                       // 44
+constexpr int kEnteringKingInputs = 2 * kEnteringKingPerSide;                   // 88
+constexpr int kGroupBInputs = kEnteringKingOff + kEnteringKingInputs;           // 266,860
+constexpr int kMaxActiveB = 896;        // 38 slots + threat pairs + FS3 king-zone + FS4 EK
 
 // Threat target class: P 0, L 1, N 2, S 3, gold-like 4, bishop-like 5,
 // rook-like 6, king 7.
@@ -217,6 +230,8 @@ struct Wdl {
   float win = 0.0f;
   float draw = 0.0f;
   float loss = 0.0f;
+  // Predicted remaining plies from optional Moves-Left Head (< 0 if absent).
+  float moves_left = -1.0f;
   float Score() const { return win + 0.5f * draw; }
 };
 
@@ -252,6 +267,7 @@ void Init();
 // Identifiers of the compiled mappings, stored in weight-file headers.
 uint32_t FeatureSetId();
 uint32_t ValueFeatureSetId();
+uint32_t ValueFeatureSetIdFS3();
 uint32_t PolicyFeatureSetId();
 uint32_t BucketTableId(bool see_doubling);
 
