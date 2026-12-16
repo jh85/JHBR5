@@ -77,9 +77,17 @@ struct child_node_t {
   bool IsWin() const { return flags.load(std::memory_order_acquire) & kWin; }
   bool IsLose() const { return flags.load(std::memory_order_acquire) & kLose; }
   bool IsDraw() const { return flags.load(std::memory_order_acquire) & kDraw; }
+  bool IsMateSearched() const {
+    return (flags.load(std::memory_order_acquire) & kMateSearched) != 0;
+  }
   void SetWin() { flags.fetch_or(kWin, std::memory_order_acq_rel); }
   void SetLose() { flags.fetch_or(kLose, std::memory_order_acq_rel); }
   void SetDraw() { flags.fetch_or(kDraw, std::memory_order_acq_rel); }
+  // Atomically claims the one-shot internal PV mate search slot for this edge.
+  bool TryClaimMateSearch() {
+    return (flags.fetch_or(kMateSearched, std::memory_order_acq_rel) &
+            kMateSearched) == 0;
+  }
 
   // The child node (lazily created) lives in the edge itself: one array per
   // expansion, no separate slot array (JHBR5 memory reduction). Field order
@@ -92,7 +100,7 @@ struct child_node_t {
   std::atomic<float> win{0.0f};
 
  private:
-  enum : uint8_t { kWin = 1, kLose = 2, kDraw = 4 };
+  enum : uint8_t { kWin = 1, kLose = 2, kDraw = 4, kMateSearched = 8 };
 };
 static_assert(sizeof(child_node_t) <= 24, "child_node_t grew; check the layout");
 

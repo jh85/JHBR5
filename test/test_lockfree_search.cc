@@ -275,6 +275,50 @@ void TestRootMateWorkerStopsMcts() {
             IsLegalMove(mate_position, result.best_move));
 }
 
+void TestPvMateSearch() {
+  // Exact ply-327 trap from gikou2 vs jhbr2: after 7g6h 5i6h+, Black has a
+  // forced 15-ply mate (G*1c ...). Even with leaf_mate_depth=0 and
+  // root_mate_depth=0 (and random nets), high-visit PV mate search must fire
+  // on internal edges and prove the mate inside the MCTS tree.
+  ShogiBoard pos;
+  Check("pv-mate position parses",
+        pos.SetFromSfen(
+            "l7l/3s2n1p/p5pk1/2Pp1+R1pP/6P1L/1PS5n/PK1P1+p1N1/2SbP4/LG1N1b3 "
+            "b 2P2GR2psg 1"));
+  SearchConfig config = BaseConfig(2);
+  config.max_nodes = 4000;
+  config.pv_mate_nodes = 1500;
+  config.pv_mate_min_visits = 32;
+  config.pv_mate_max_depth = 8;
+  config.pv_mate_max_ply = 31;
+
+  Search search(&g_nets, config);
+  const SearchResult r = search.Run(pos, pos.Hash(), {});
+  CheckResult("pv-mate search", r, pos, config.max_nodes);
+  Check("pv-mate triggers on high-visit internal edges", r.pv_mate_calls > 0);
+
+  // Position where Black has quiet moves that allow White a forced 3-ply mate
+  // (G*5h 4i5h 5g5h, invisible to leaf_mate_depth=1 because 4i guards 5h!),
+  // plus safe evasions so Black does not resign. With root_mate_depth=0,
+  // high-visit PV mate search must fire and prove the 3-ply internal mate.
+  ShogiBoard trap;
+  Check("pv-mate 3-ply trap parses",
+        trap.SetFromSfen("k8/9/9/9/9/4r4/1R2g3P/9/3LKG3 b 2g 1"));
+  SearchConfig cfg2 = BaseConfig(1);
+  cfg2.max_nodes = 1500;
+  cfg2.leaf_mate_depth = 1;
+  cfg2.root_mate_depth = 0;
+  cfg2.pv_mate_nodes = 1000;
+  cfg2.pv_mate_min_visits = 8;
+  cfg2.pv_mate_max_depth = 6;
+  Search s2(&g_nets, cfg2);
+  const SearchResult r2 = s2.Run(trap, trap.Hash(), {});
+  Check("pv-mate proves multi-ply internal mate",
+        r2.pv_mate_calls > 0 && r2.pv_mate_hits > 0);
+  Check("pv-mate 3-ply position returns legal move",
+        !r2.best_move.is_null() && IsLegalMove(trap, r2.best_move));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -298,6 +342,7 @@ int main(int argc, char** argv) {
   TestAdaptiveDeadlineStopsWorkers();
   TestStartedHookKeepsEarlyStop();
   TestRootMateWorkerStopsMcts();
+  TestPvMateSearch();
   std::remove(vpath.c_str());
   std::remove(ppath.c_str());
   std::printf("\n=== MCTS search (NNUE): %d failed ===\n", failures);

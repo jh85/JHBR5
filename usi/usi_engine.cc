@@ -267,6 +267,10 @@ void USIEngine::CmdUsi() {
   Send("option name LeafMateDepth type spin default 1 min 0 max 7");
   Send("option name WinningLeafMateDepth type spin default 0 min 0 max 7");
   Send("option name WinningLeafMateQ type string default 0.90");
+  Send("option name PvMateNodes type spin default 0 min 0 max 100000");
+  Send("option name PvMateMinVisits type spin default 128 min 1 max 100000");
+  Send("option name PvMateMaxDepth type spin default 8 min 1 max 32");
+  Send("option name PvMateMaxPly type spin default 31 min 3 max 129");
   Send("option name EnteringKingRule type combo default CSARule27 var CSARule27 var CSARule24 var NoEnteringKing");
   Send("option name EnteringKingEvalWeight type string default 0.0");
   Send("option name ScoreUtilityWeight type string default 0.0");
@@ -574,6 +578,41 @@ void USIEngine::RegisterOptionParsers() {
 
   option_parsers_["winningleafmateq"] =
       float_option(&dlshogi_mcts::SearchConfig::winning_leaf_mate_q, 0.5f, 1.0f);
+
+  option_parsers_["pvmatenodes"] =
+      [this, reset_search](const std::string& /*name*/,
+                           const std::string& value) {
+        search_config_.pv_mate_nodes = std::clamp(ParseInt(value), 0, 100000);
+        reset_search();
+        return OptionSetResult::kSetAndLog;
+      };
+
+  option_parsers_["pvmateminvisits"] =
+      [this, reset_search](const std::string& /*name*/,
+                           const std::string& value) {
+        search_config_.pv_mate_min_visits =
+            std::clamp(ParseInt(value), 1, 100000);
+        reset_search();
+        return OptionSetResult::kSetAndLog;
+      };
+
+  option_parsers_["pvmatemaxdepth"] =
+      [this, reset_search](const std::string& /*name*/,
+                           const std::string& value) {
+        search_config_.pv_mate_max_depth = std::clamp(ParseInt(value), 1, 32);
+        reset_search();
+        return OptionSetResult::kSetAndLog;
+      };
+
+  option_parsers_["pvmatemaxply"] =
+      [this, reset_search](const std::string& /*name*/,
+                           const std::string& value) {
+        int p = std::clamp(ParseInt(value), 3, 129);
+        if (p % 2 == 0) ++p;
+        search_config_.pv_mate_max_ply = p;
+        reset_search();
+        return OptionSetResult::kSetAndLog;
+      };
 
   option_parsers_["enteringkingrule"] =
       [this, reset_search](const std::string& /*name*/,

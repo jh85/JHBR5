@@ -71,6 +71,15 @@ struct SearchConfig {
   int winning_leaf_mate_depth = 0;
   float winning_leaf_mate_q = 0.90f;
 
+  // High-visit internal PV mate search (dlshogi PV_Mate_Search analogue).
+  // When pv_mate_nodes > 0, each edge at depth <= pv_mate_max_depth is probed
+  // once via a bounded BNS checkmate search when its visits reach
+  // pv_mate_min_visits, marking proven mates directly in the MCTS tree.
+  int pv_mate_nodes = 0;
+  int pv_mate_min_visits = 128;
+  int pv_mate_max_depth = 8;
+  int pv_mate_max_ply = 31;
+
   // Entering-king declaration rule and optional leaf declaration-race shaping.
   lczero::ShogiBoard::EnteringKingRule entering_king_rule =
       lczero::ShogiBoard::EnteringKingRule::kCsa27;
@@ -130,6 +139,8 @@ struct SearchResult {
   std::vector<lczero::Move> pv;
   uint64_t evals = 0;
   uint64_t expansions = 0;
+  uint64_t pv_mate_calls = 0;
+  uint64_t pv_mate_hits = 0;
   // Root children (move, completed visits) in child order, and the best
   // child's Q from the side to move (datagen / RootDistOutput).
   std::vector<std::pair<lczero::Move, int>> root_visits;
@@ -208,6 +219,8 @@ class Search {
   std::atomic<int> playout_count_{0};
   std::atomic<uint64_t> evals_{0};
   std::atomic<uint64_t> expansions_{0};
+  std::atomic<uint64_t> pv_mate_calls_{0};
+  std::atomic<uint64_t> pv_mate_hits_{0};
   Timer timer_;
   jhbr2::AdaptiveTimeController time_controller_;
   std::atomic<int> last_time_check_ms_{-1000000};

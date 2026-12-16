@@ -169,6 +169,7 @@ class UCTSearcher {
   int thread_id_;
   jhbr5::nnue::Evaluator evaluator_;
   std::vector<float> logits_;
+  std::unique_ptr<jhbr2::MateBnsSolver> pv_mate_bns_;
   std::thread handle_;
 };
 
@@ -429,6 +430,8 @@ SearchResult Search::Run(ShogiBoard board, uint64_t starting_pos_key,
   playout_count_.store(0, std::memory_order_release);
   evals_.store(0, std::memory_order_release);
   expansions_.store(0, std::memory_order_release);
+  pv_mate_calls_.store(0, std::memory_order_release);
+  pv_mate_hits_.store(0, std::memory_order_release);
   eval_cache_.ResetStats();
   timer_.Restart(move_start);
   time_controller_.Reset(config_.time_budget,
@@ -679,6 +682,39 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
     return PlayoutStatus::kTerminal;
   }
 
+  // One-shot bounded BNS checkmate search on high-visit internal PV nodes.
+  // If the side to move at `current` has a forced mate, mark `parent` losing
+  // (SetWin in dlshogi's opponent-result convention) and annotate the winning
+  // mate move inside `current` so SelectPuctChild/GetPV propagate it cleanly.
+  if (parent && cfg.pv_mate_nodes > 0 && depth <= cfg.pv_mate_max_depth &&
+      !parent->IsMateSearched() &&
+      parent->move_count.load(std::memory_order_relaxed) >=
+          cfg.pv_mate_min_visits &&
+      parent->TryClaimMateSearch()) {
+    if (!pv_mate_bns_) {
+      pv_mate_bns_ = std::make_unique<jhbr2::MateBnsSolver>(
+          /*tt_mb=*/1, static_cast<size_t>(cfg.pv_mate_nodes));
+      pv_mate_bns_->set_move_cache_mb(0);
+      pv_mate_bns_->set_max_ply(cfg.pv_mate_max_ply);
+    }
+    owner_->pv_mate_calls_.fetch_add(1, std::memory_order_relaxed);
+    const Move mate_move = pv_mate_bns_->search(
+        *board, static_cast<size_t>(cfg.pv_mate_nodes));
+    if (!mate_move.is_null() && !jhbr2::MateBnsSolver::IsNoMate(mate_move)) {
+      owner_->pv_mate_hits_.fetch_add(1, std::memory_order_relaxed);
+      if (current->child) {
+        for (int i = 0; i < current->child_num; ++i) {
+          if (current->child[i].move == mate_move) {
+            current->child[i].SetLose();
+            break;
+          }
+        }
+      }
+      visitor.terminal_value = ResolveTerminalEdge(parent, EdgeOutcome::kLoss);
+      return PlayoutStatus::kTerminal;
+    }
+  }
+
   const unsigned next = SelectMaxUcbChild(parent, current);
   child_node_t* edge = &current->child[next];
   AddVirtualLoss(edge, current);
@@ -829,6 +865,8 @@ SearchResult Search::BuildResult() const {
   result.nps = result.time_sec > 0.001f ? result.nodes / result.time_sec : 0.0f;
   result.evals = evals_.load(std::memory_order_acquire);
   result.expansions = expansions_.load(std::memory_order_acquire);
+  result.pv_mate_calls = pv_mate_calls_.load(std::memory_order_acquire);
+  result.pv_mate_hits = pv_mate_hits_.load(std::memory_order_acquire);
   result.cache = eval_cache_.GetStats();
   result.time_budget = config_.time_budget;
   result.time_decision = time_controller_.decision();
