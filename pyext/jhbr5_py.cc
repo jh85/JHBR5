@@ -465,6 +465,76 @@ PYBIND11_MODULE(jhbr5, m) {
     std::string s = raw;
     return nnue::Crc32c(s.data(), s.size());
   });
+  m.def("value_batch_from_heads", [](const py::bytes& raw_heads) {
+    EnsureInit();
+    std::string_view sv(raw_heads);
+    if (sv.size() % sizeof(data::RecordHead) != 0) {
+      throw std::runtime_error("raw_heads length must be a multiple of 44 bytes");
+    }
+    const size_t n = sv.size() / sizeof(data::RecordHead);
+    std::vector<int64_t> a_us, a_us_kp, a_us_off = {0};
+    std::vector<int64_t> a_them, a_them_kp, a_them_off = {0};
+    std::vector<int64_t> b, b_off = {0};
+    std::vector<int64_t> b_slot, b_slot_off = {0};
+    std::vector<int64_t> v_bucket(n);
+    std::vector<float> score(n);
+    a_us.reserve(n * 40);
+    a_us_kp.reserve(n * 40);
+    a_them.reserve(n * 40);
+    a_them_kp.reserve(n * 40);
+    b.reserve(n * 140);
+    b_slot.reserve(n * 42);
+    {
+      py::gil_scoped_release release;
+      ShogiBoard board;
+      nnue::FeatureList<nnue::kMaxActiveA> fa;
+      nnue::FeatureList<nnue::kMaxActiveB> fb;
+      for (size_t i = 0; i < n; ++i) {
+        data::RecordHead rh;
+        std::memcpy(&rh, sv.data() + i * sizeof(data::RecordHead), sizeof(rh));
+        lczero::PackedSfen packed;
+        std::memcpy(packed.data.data(), rh.sfen, 32);
+        if (!board.SetFromPackedSfen(packed, std::max<int>(1, rh.game_ply))) {
+          throw std::runtime_error("undecodable packed sfen in value_batch_from_heads");
+        }
+        const lczero::Color stm = board.side_to_move();
+        v_bucket[i] = nnue::ValueBucket(board);
+        nnue::GroupAFeatures(board, stm, &fa);
+        for (int f = 0; f < fa.n; ++f) {
+          a_us.push_back(fa.idx[f]);
+          a_us_kp.push_back(nnue::KPrelIndex(fa.idx[f]));
+        }
+        a_us_off.push_back(static_cast<int64_t>(a_us.size()));
+        nnue::GroupAFeatures(board, ~stm, &fa);
+        for (int f = 0; f < fa.n; ++f) {
+          a_them.push_back(fa.idx[f]);
+          a_them_kp.push_back(nnue::KPrelIndex(fa.idx[f]));
+        }
+        a_them_off.push_back(static_cast<int64_t>(a_them.size()));
+        const int n_slots = nnue::GroupBFeatures(board, &fb);
+        b.insert(b.end(), fb.idx, fb.idx + fb.n);
+        b_off.push_back(static_cast<int64_t>(b.size()));
+        b_slot.insert(b_slot.end(), fb.idx, fb.idx + n_slots);
+        b_slot_off.push_back(static_cast<int64_t>(b_slot.size()));
+        score[i] = static_cast<float>(rh.score);
+      }
+    }
+    py::dict d;
+    d["n"] = static_cast<int64_t>(n);
+    d["a_us_idx"] = Vec(a_us);
+    d["a_us_kp"] = Vec(a_us_kp);
+    d["a_us_off"] = Vec(a_us_off);
+    d["a_them_idx"] = Vec(a_them);
+    d["a_them_kp"] = Vec(a_them_kp);
+    d["a_them_off"] = Vec(a_them_off);
+    d["b_idx"] = Vec(b);
+    d["b_off"] = Vec(b_off);
+    d["b_slot_idx"] = Vec(b_slot);
+    d["b_slot_off"] = Vec(b_slot_off);
+    d["v_bucket"] = Vec(v_bucket);
+    d["score"] = Vec(score);
+    return d;
+  }, "Fast ValueNet-only featurization directly from packed 44-byte RecordHead bytes");
   m.def("write_net", &WriteNet, py::arg("path"), py::arg("kind"), py::arg("l1"), py::arg("l2"),
         py::arg("l3"), py::arg("qa"), py::arg("qb"), py::arg("q_pst"), py::arg("see"),
         py::arg("tensors"),

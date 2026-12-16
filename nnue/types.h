@@ -224,7 +224,14 @@ constexpr int kPolicyQB = 128;    // policy readout weight scale
 constexpr int kQPst = 256;        // PST skip weight scale
 constexpr int kValueStacks = 8;   // phase-conditioned output stacks (L2 -> L3 -> L4)
 constexpr int kValueL2 = 32;
+constexpr int kMaxValueL2 = 128;
 constexpr int kValueL3 = 64;
+
+enum class EkMode : uint8_t {
+  kNone = 0,       // Legacy FS3 (266,772 Group B inputs)
+  kFs4All = 1,     // Legacy FS4 (266,860 Group B inputs, ungated EK)
+  kFs4Gated = 2,   // FS4G (266,860 Group B inputs, EK gated on king_rank <= 3)
+};
 
 struct Wdl {
   float win = 0.0f;
@@ -267,6 +274,7 @@ void Init();
 // Identifiers of the compiled mappings, stored in weight-file headers.
 uint32_t FeatureSetId();
 uint32_t ValueFeatureSetId();
+uint32_t ValueFeatureSetIdFS4();
 uint32_t ValueFeatureSetIdFS3();
 uint32_t PolicyFeatureSetId();
 uint32_t BucketTableId(bool see_doubling);

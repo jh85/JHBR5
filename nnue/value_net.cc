@@ -17,34 +17,38 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
   }
   if (h.feature_set_id == FeatureSetId() ||
       h.feature_set_id == ValueFeatureSetId()) {
-    has_ek_features_ = true;
+    ek_mode_ = EkMode::kFs4Gated;
+  } else if (h.feature_set_id == ValueFeatureSetIdFS4()) {
+    ek_mode_ = EkMode::kFs4All;
   } else if (h.feature_set_id == ValueFeatureSetIdFS3() ||
              h.feature_set_id == PolicyFeatureSetId()) {
-    has_ek_features_ = false;
+    ek_mode_ = EkMode::kNone;
   } else {
     *err = path + ": feature set id mismatch (net was trained for a different mapping)";
     return false;
   }
   l1_ = static_cast<int>(h.l1[0]);
+  l2_ = static_cast<int>(h.l2);
   qb_ = static_cast<int>(h.qb);
   if (l1_ <= 0 || l1_ % 256 != 0 || h.l1[1] != h.l1[0] || h.l1[2] != h.l1[0] ||
-      h.l2 != kValueL2 || h.l3 != kValueL3 || h.qa != kQA || h.q_pst != kQPst ||
-      qb_ <= 0) {
+      l2_ <= 0 || l2_ > kMaxValueL2 || h.l3 != kValueL3 || h.qa != kQA ||
+      h.q_pst != kQPst || qb_ <= 0) {
     *err = path + ": unsupported value-net dimensions";
     return false;
   }
   const auto L1 = static_cast<uint64_t>(l1_);
+  const auto L2 = static_cast<uint64_t>(l2_);
   const uint64_t half3 = 3 * L1 / 2;
   const uint64_t S = static_cast<uint64_t>(kValueStacks);
   const uint64_t b_rows = static_cast<uint64_t>(
-      has_ek_features_ ? kGroupBInputs : kGroupBInputsFS3);
+      ek_mode_ != EkMode::kNone ? kGroupBInputs : kGroupBInputsFS3);
   a_w = file_.TensorAs<int8_t>("a_w", DType::kI8, {kGroupAInputs, L1}, err);
   a_b = file_.TensorAs<int16_t>("a_b", DType::kI16, {L1}, err);
   b_w = file_.TensorAs<int8_t>("b_w", DType::kI8, {b_rows, L1}, err);
   b_b = file_.TensorAs<int16_t>("b_b", DType::kI16, {L1}, err);
-  l2_w = file_.TensorAs<int16_t>("l2_w", DType::kI16, {S, kValueL2, half3}, err);
-  l2_b = file_.TensorAs<int16_t>("l2_b", DType::kI16, {S, kValueL2}, err);
-  l3_w = file_.TensorAs<float>("l3_w", DType::kF32, {S, kValueL3, kValueL2}, err);
+  l2_w = file_.TensorAs<int16_t>("l2_w", DType::kI16, {S, L2, half3}, err);
+  l2_b = file_.TensorAs<int16_t>("l2_b", DType::kI16, {S, L2}, err);
+  l3_w = file_.TensorAs<float>("l3_w", DType::kF32, {S, kValueL3, L2}, err);
   l3_b = file_.TensorAs<float>("l3_b", DType::kF32, {S, kValueL3}, err);
   l4_w = file_.TensorAs<float>("l4_w", DType::kF32, {S, 3, kValueL3}, err);
   l4_b = file_.TensorAs<float>("l4_b", DType::kF32, {S, 3}, err);
@@ -114,7 +118,7 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   const int16_t* acc_us = RefreshFrame(board, stm);
   const int16_t* acc_them = RefreshFrame(board, ~stm);
 
-  const int n_slots = GroupBFeatures(board, &feats_b_, net_->has_ek_features());
+  const int n_slots = GroupBFeatures(board, &feats_b_, net_->ek_mode());
   const size_t stride = static_cast<size_t>(l1_);
   for (int i = 0; i < feats_b_.n; ++i) simd::Prefetch(net_->b_w + feats_b_.idx[i] * stride);
   int16_t* acc_b = acc_b_.data();
@@ -130,17 +134,18 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
 
   const int stack = ValueBucket(board);
   const int n2 = 3 * half;
-  const int16_t* l2_w = net_->l2_w + static_cast<size_t>(stack) * kValueL2 * n2;
-  const int16_t* l2_b = net_->l2_b + static_cast<size_t>(stack) * kValueL2;
-  const float* l3_w = net_->l3_w + static_cast<size_t>(stack) * kValueL3 * kValueL2;
+  const int l2 = net_->l2();
+  const int16_t* l2_w = net_->l2_w + static_cast<size_t>(stack) * l2 * n2;
+  const int16_t* l2_b = net_->l2_b + static_cast<size_t>(stack) * l2;
+  const float* l3_w = net_->l3_w + static_cast<size_t>(stack) * kValueL3 * l2;
   const float* l3_b = net_->l3_b + static_cast<size_t>(stack) * kValueL3;
   const float* l4_w = net_->l4_w + static_cast<size_t>(stack) * 3 * kValueL3;
   const float* l4_b = net_->l4_b + static_cast<size_t>(stack) * 3;
 
   const float inv_qa2 = 1.0f / static_cast<float>(kQA * kQA);
   const float inv_qb = 1.0f / static_cast<float>(net_->qb());
-  float sx[kValueL2];
-  for (int j = 0; j < kValueL2; ++j) {
+  float sx[kMaxValueL2];
+  for (int j = 0; j < l2; ++j) {
     const int32_t s = simd::DotI16I16(l2_w + static_cast<size_t>(j) * n2, act, n2);
     const float x = (static_cast<float>(s) * inv_qa2 + static_cast<float>(l2_b[j])) * inv_qb;
     sx[j] = SCReLU(x);
@@ -149,8 +154,8 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   float sy[kValueL3];
   for (int j = 0; j < kValueL3; ++j) {
     float s = l3_b[j];
-    const float* w = l3_w + static_cast<size_t>(j) * kValueL2;
-    for (int i = 0; i < kValueL2; ++i) s += w[i] * sx[i];
+    const float* w = l3_w + static_cast<size_t>(j) * l2;
+    for (int i = 0; i < l2; ++i) s += w[i] * sx[i];
     sy[j] = SCReLU(s);
   }
 

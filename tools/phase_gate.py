@@ -130,9 +130,10 @@ def eval_mlh(model, rec_path, max_pos=50000):
 def eval_ckpt(ckpt_path, data_dir, wdl_lambda):
     ck = torch.load(ckpt_path, map_location="cpu")
     b_rows = ck["state_dict"]["b.emb.weight"].shape[0]
+    l2 = ck.get("l2", ck["state_dict"]["l2_shared.weight"].shape[0])
     use_mlh = ck.get("use_mlh", "mlh_shared.weight" in ck["state_dict"])
     m = ValueNet(ck["l1"], factorise=ck.get("factorise", True),
-                 use_mlh=use_mlh, group_b_inputs=b_rows).cuda().eval()
+                 use_mlh=use_mlh, group_b_inputs=b_rows, l2=l2).cuda().eval()
     m.load_state_dict(ck["state_dict"])
     res = {}
     res["suisho_1ply"] = eval_suite(

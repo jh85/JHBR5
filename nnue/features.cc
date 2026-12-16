@@ -19,6 +19,7 @@ PairTables g_pairs;
 Bitboard g_below_mask[81];
 uint32_t g_feature_set_id = 0;
 uint32_t g_value_feature_set_id = 0;
+uint32_t g_value_fs4_feature_set_id = 0;
 uint32_t g_value_fs3_feature_set_id = 0;
 uint32_t g_policy_feature_set_id = 0;
 uint32_t g_bucket_table_id[2] = {0, 0};
@@ -141,8 +142,9 @@ void Init() {
   InitPairs();
   InitMoveBuckets();
 
+  // Current FS4G ValueNet feature-set id (gated EK: king_rank <= 3).
   uint32_t h = 2166136261u;
-  h = Fnv1a(h, "JHBR5-FS4", 9);
+  h = Fnv1a(h, "JHBR5-FS4G", 10);
   h = FnvInt(h, kKingBuckets);
   h = FnvInt(h, kValueStacks);
   h = FnvInt(h, kNumSlots);
@@ -155,6 +157,22 @@ void Init() {
   h = Fnv1a(h, g_pairs.off, sizeof(g_pairs.off));
   g_feature_set_id = h;
   g_value_feature_set_id = h;
+
+  // Legacy FS4 (ungated EK) ValueNet feature-set id so existing FS4 v2 nets
+  // stay seamlessly loadable alongside FS4G and FS3 ValueNets.
+  uint32_t hv4 = 2166136261u;
+  hv4 = Fnv1a(hv4, "JHBR5-FS4", 9);
+  hv4 = FnvInt(hv4, kKingBuckets);
+  hv4 = FnvInt(hv4, kValueStacks);
+  hv4 = FnvInt(hv4, kNumSlots);
+  hv4 = FnvInt(hv4, kGroupAInputs);
+  hv4 = FnvInt(hv4, kGroupBInputs);
+  hv4 = FnvInt(hv4, kKingZoneInputs);
+  hv4 = FnvInt(hv4, kEnteringKingInputs);
+  hv4 = FnvInt(hv4, kPolicyInputs);
+  hv4 = FnvInt(hv4, kThreatClasses);
+  hv4 = Fnv1a(hv4, g_pairs.off, sizeof(g_pairs.off));
+  g_value_fs4_feature_set_id = hv4;
 
   // FS3-V1 ValueNet feature-set id (266,772 Group B inputs, trained when
   // kPolicyInputs was 10819) so existing FS3 ValueNets (e.g. FS3-W v3) stay
@@ -209,6 +227,11 @@ uint32_t FeatureSetId() {
 uint32_t ValueFeatureSetId() {
   assert(g_initialized);
   return g_value_feature_set_id;
+}
+
+uint32_t ValueFeatureSetIdFS4() {
+  assert(g_initialized);
+  return g_value_fs4_feature_set_id;
 }
 
 uint32_t ValueFeatureSetIdFS3() {
@@ -331,7 +354,7 @@ void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
 }
 
 int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
-                   bool include_ek) {
+                   EkMode ek_mode) {
   out->Clear();
   const Color stm = board.side_to_move();
   const Bitboard occ = board.occupied();
@@ -577,20 +600,24 @@ int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
     out->Push(kKingZoneOff + kOffPinned + ko * 3 + pinned_cnt);
   }
 
-  // 4. Rule-agnostic entering-king features (JHBR5-FS4).
+  // 4. Rule-agnostic entering-king features (JHBR5-FS4G / FS4).
   //    Encodes raw camp pieces (1..12) and raw points (10..34) so both
   //    CSARule27 (28/27) and CSARule24 (24 draw / 31 win) are fully resolved.
-  if (include_ek) {
+  //    In FS4G (kFs4Gated), only emitted when the king is on ranks 1..4
+  //    (in or adjacent to the enemy camp) to prevent noise in normal endgames.
+  if (ek_mode != EkMode::kNone) {
     const Color ek_color[2] = {stm, ~stm};
     for (int ko = 0; ko < 2; ++ko) {
       const Color kc = ek_color[ko];
       const int base = kEnteringKingOff + ko * kEnteringKingPerSide;
       const Square ksq = board.king_square(kc);
       if (!ksq.IsValid()) continue;
+      const int k_rank = FrameSq(kc, ksq) % 9;
+      if (ek_mode == EkMode::kFs4Gated && k_rank > 3) continue;
       const auto ek = board.ComputeEnteringKingInfo(kc);
       if (ek.king_in_camp) {
         out->Push(base + 0);
-      } else if ((FrameSq(kc, ksq) % 9) == 3) {
+      } else if (k_rank == 3) {
         out->Push(base + 1);
       }
       const int pcs = std::min(ek.pieces_in_camp, 12);

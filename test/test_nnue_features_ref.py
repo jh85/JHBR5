@@ -204,7 +204,7 @@ def fnv1a(h, data):
 
 def feature_set_id():
     h = 2166136261
-    h = fnv1a(h, b"JHBR5-FS4")
+    h = fnv1a(h, b"JHBR5-FS4G")
     for v in (KING_BUCKETS, VALUE_STACKS, NUM_SLOTS, GROUP_A, GROUP_B,
               KING_ZONE_INPUTS, ENTERING_KING_INPUTS, POLICY_INPUTS, THREAT_CLASSES):
         h = fnv1a(h, struct.pack("<i", v))
@@ -473,6 +473,8 @@ def group_b(pos):
             continue
         ksq = pos.king[kc]
         kr = frame_sq(kc, ksq) % 9
+        if kr > 3:
+            continue
         king_in_camp = kr <= 2
         if king_in_camp:
             out.append(base + 0)

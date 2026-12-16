@@ -47,18 +47,19 @@ NetHeader BaseHeader(uint32_t kind) {
 }  // namespace
 
 bool WriteRandomValueNet(const std::string& path, int l1, uint64_t seed,
-                         std::string* err) {
+                         std::string* err, int l2) {
   SplitMix64 rng{seed};
   const size_t L1 = static_cast<size_t>(l1);
+  const size_t L2 = static_cast<size_t>(l2);
   const size_t half3 = 3 * L1 / 2;
   const size_t S = static_cast<size_t>(kValueStacks);
   std::vector<int8_t> a_w(static_cast<size_t>(kGroupAInputs) * L1);
   std::vector<int16_t> a_b(L1);
   std::vector<int8_t> b_w(static_cast<size_t>(kGroupBInputs) * L1);
   std::vector<int16_t> b_b(L1);
-  std::vector<int16_t> l2_w(S * static_cast<size_t>(kValueL2) * half3);
-  std::vector<int16_t> l2_b(S * kValueL2);
-  std::vector<float> l3_w(S * static_cast<size_t>(kValueL3) * kValueL2), l3_b(S * kValueL3);
+  std::vector<int16_t> l2_w(S * L2 * half3);
+  std::vector<int16_t> l2_b(S * L2);
+  std::vector<float> l3_w(S * static_cast<size_t>(kValueL3) * L2), l3_b(S * kValueL3);
   std::vector<float> l4_w(S * static_cast<size_t>(3) * kValueL3), l4_b(S * 3);
   std::vector<int16_t> pst(static_cast<size_t>(kNumSlots) * 3);
   Fill(a_w, rng, -6, 6);
@@ -78,9 +79,9 @@ bool WriteRandomValueNet(const std::string& path, int l1, uint64_t seed,
   w.AddTensor("a_b", DType::kI16, {L1}, a_b.data());
   w.AddTensor("b_w", DType::kI8, {kGroupBInputs, L1}, b_w.data());
   w.AddTensor("b_b", DType::kI16, {L1}, b_b.data());
-  w.AddTensor("l2_w", DType::kI16, {S, kValueL2, half3}, l2_w.data());
-  w.AddTensor("l2_b", DType::kI16, {S, kValueL2}, l2_b.data());
-  w.AddTensor("l3_w", DType::kF32, {S, kValueL3, kValueL2}, l3_w.data());
+  w.AddTensor("l2_w", DType::kI16, {S, L2, half3}, l2_w.data());
+  w.AddTensor("l2_b", DType::kI16, {S, L2}, l2_b.data());
+  w.AddTensor("l3_w", DType::kF32, {S, kValueL3, L2}, l3_w.data());
   w.AddTensor("l3_b", DType::kF32, {S, kValueL3}, l3_b.data());
   w.AddTensor("l4_w", DType::kF32, {S, 3, kValueL3}, l4_w.data());
   w.AddTensor("l4_b", DType::kF32, {S, 3}, l4_b.data());
@@ -89,7 +90,7 @@ bool WriteRandomValueNet(const std::string& path, int l1, uint64_t seed,
   NetHeader h = BaseHeader(kNetKindValue);
   h.l1[0] = h.l1[1] = h.l1[2] = static_cast<uint32_t>(l1);
   h.l1[3] = static_cast<uint32_t>(kValueStacks);
-  h.l2 = kValueL2;
+  h.l2 = static_cast<uint32_t>(l2);
   h.l3 = kValueL3;
   h.qb = 256;
   return w.Write(path, h, err);

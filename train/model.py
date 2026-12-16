@@ -56,9 +56,10 @@ class SparseGroup(nn.Module):
 
 
 class ValueNet(nn.Module):
-    def __init__(self, l1=1024, factorise=True, sparse=False, use_mlh=False, group_b_inputs=None):
+    def __init__(self, l1=1024, factorise=True, sparse=False, use_mlh=False, group_b_inputs=None, l2=None):
         super().__init__()
         self.l1 = l1
+        self.l2 = l2 or jhbr5.VALUE_L2
         self.factorise = factorise
         self.use_mlh = use_mlh
         self.group_b_inputs = group_b_inputs or jhbr5.GROUP_B_INPUTS
@@ -80,12 +81,12 @@ class ValueNet(nn.Module):
         # and folded into [S, ...] tensors at export.
         S = self.num_stacks
         half3 = 3 * l1 // 2
-        self.l2_shared = nn.Linear(half3, jhbr5.VALUE_L2)
-        self.l2_delta_w = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L2, half3))
-        self.l2_delta_b = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L2))
+        self.l2_shared = nn.Linear(half3, self.l2)
+        self.l2_delta_w = nn.Parameter(torch.zeros(S, self.l2, half3))
+        self.l2_delta_b = nn.Parameter(torch.zeros(S, self.l2))
 
-        self.l3_shared = nn.Linear(jhbr5.VALUE_L2, jhbr5.VALUE_L3)
-        self.l3_delta_w = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L3, jhbr5.VALUE_L2))
+        self.l3_shared = nn.Linear(self.l2, jhbr5.VALUE_L3)
+        self.l3_delta_w = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L3, self.l2))
         self.l3_delta_b = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L3))
 
         self.l4_shared = nn.Linear(jhbr5.VALUE_L3, 3)
@@ -123,11 +124,11 @@ class ValueNet(nn.Module):
         v_bucket = batch["v_bucket"]
         ar = torch.arange(B, device=h.device)
 
-        w2 = (self.l2_shared.weight.unsqueeze(0) + self.l2_delta_w).reshape(S * jhbr5.VALUE_L2, h.shape[1])
-        b2 = (self.l2_shared.bias.unsqueeze(0) + self.l2_delta_b).reshape(S * jhbr5.VALUE_L2)
-        x = F.linear(h, w2, b2).view(B, S, jhbr5.VALUE_L2)[ar, v_bucket]
+        w2 = (self.l2_shared.weight.unsqueeze(0) + self.l2_delta_w).reshape(S * self.l2, h.shape[1])
+        b2 = (self.l2_shared.bias.unsqueeze(0) + self.l2_delta_b).reshape(S * self.l2)
+        x = F.linear(h, w2, b2).view(B, S, self.l2)[ar, v_bucket]
 
-        w3 = (self.l3_shared.weight.unsqueeze(0) + self.l3_delta_w).reshape(S * jhbr5.VALUE_L3, jhbr5.VALUE_L2)
+        w3 = (self.l3_shared.weight.unsqueeze(0) + self.l3_delta_w).reshape(S * jhbr5.VALUE_L3, self.l2)
         b3 = (self.l3_shared.bias.unsqueeze(0) + self.l3_delta_b).reshape(S * jhbr5.VALUE_L3)
         y = F.linear(screlu(x), w3, b3).view(B, S, jhbr5.VALUE_L3)[ar, v_bucket]
         sy = screlu(y)

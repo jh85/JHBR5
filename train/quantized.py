@@ -22,6 +22,7 @@ def _q(t, scale, dtype, lo, hi):
 
 def quantize_value(model, qb):
     l1 = model.l1
+    l2 = getattr(model, "l2", jhbr5.VALUE_L2)
     S = model.num_stacks
     a_w = model.folded_a_weight()
     l2_w, l2_b = model.folded_l2()
@@ -32,9 +33,9 @@ def quantize_value(model, qb):
         "a_b": _q(model.a.bias, QA, np.int16, -32767, 32767),
         "b_w": _q(model.b.emb.weight, QA, np.int8, -127, 127),
         "b_b": _q(model.b.bias, QA, np.int16, -32767, 32767),
-        "l2_w": _q(l2_w, qb, np.int16, -32767, 32767).reshape(S, jhbr5.VALUE_L2, 3 * l1 // 2),
-        "l2_b": _q(l2_b, qb, np.int16, -32767, 32767).reshape(S, jhbr5.VALUE_L2),
-        "l3_w": l3_w.cpu().numpy().astype(np.float32).reshape(S, jhbr5.VALUE_L3, jhbr5.VALUE_L2),
+        "l2_w": _q(l2_w, qb, np.int16, -32767, 32767).reshape(S, l2, 3 * l1 // 2),
+        "l2_b": _q(l2_b, qb, np.int16, -32767, 32767).reshape(S, l2),
+        "l3_w": l3_w.cpu().numpy().astype(np.float32).reshape(S, jhbr5.VALUE_L3, l2),
         "l3_b": l3_b.cpu().numpy().astype(np.float32).reshape(S, jhbr5.VALUE_L3),
         "l4_w": l4_w.cpu().numpy().astype(np.float32).reshape(S, 3, jhbr5.VALUE_L3),
         "l4_b": l4_b.cpu().numpy().astype(np.float32).reshape(S, 3),

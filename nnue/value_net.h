@@ -18,17 +18,19 @@ class ValueNet {
   bool Load(const std::string& path, std::string* err);
 
   int l1() const { return l1_; }
+  int l2() const { return l2_; }
   int qb() const { return qb_; }
-  bool has_ek_features() const { return has_ek_features_; }
+  EkMode ek_mode() const { return ek_mode_; }
+  bool has_ek_features() const { return ek_mode_ != EkMode::kNone; }
   bool has_mlh() const { return has_mlh_; }
 
   const int8_t* a_w = nullptr;    // [kGroupAInputs][l1]
   const int16_t* a_b = nullptr;   // [l1]
   const int8_t* b_w = nullptr;    // [kGroupBInputs or kGroupBInputsFS3][l1]
   const int16_t* b_b = nullptr;   // [l1]
-  const int16_t* l2_w = nullptr;  // [kValueStacks][kValueL2][3 * l1 / 2]
-  const int16_t* l2_b = nullptr;  // [kValueStacks][kValueL2]
-  const float* l3_w = nullptr;    // [kValueStacks][kValueL3][kValueL2]
+  const int16_t* l2_w = nullptr;  // [kValueStacks][l2][3 * l1 / 2]
+  const int16_t* l2_b = nullptr;  // [kValueStacks][l2]
+  const float* l3_w = nullptr;    // [kValueStacks][kValueL3][l2]
   const float* l3_b = nullptr;    // [kValueStacks][kValueL3]
   const float* l4_w = nullptr;    // [kValueStacks][3][kValueL3]
   const float* l4_b = nullptr;    // [kValueStacks][3]
@@ -39,8 +41,9 @@ class ValueNet {
  private:
   NetFile file_;
   int l1_ = 0;
+  int l2_ = 0;
   int qb_ = 0;
-  bool has_ek_features_ = true;
+  EkMode ek_mode_ = EkMode::kFs4Gated;
   bool has_mlh_ = false;
 };
 
