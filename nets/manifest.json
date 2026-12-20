@@ -1,15 +1,15 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-15T12:54:15.516939+00:00",
-  "architecture": "JHBR5-FS4/MB3 (ValueNet: mirrored 45 king buckets, 8 phase stacks, l1=1024, widened MLP head l2=32/l3=64 + Moves-Left Head, 1,132 FS3 king-attack features + 88 FS4 rule-agnostic entering-king features + bounded BNS root-mate guard + USI EnteringKingRule CSARule27/CSARule24/NoEnteringKing; PolicyNet: FS3 11,441 features l1=4096 + MB3 48,668 drop-zone-enriched SEE buckets)",
+  "updated_utc": "2026-12-20T06:26:06.380055+00:00",
+  "architecture": "JHBR5-FS4G/MB3 (ValueNet: mirrored 45 king buckets, 8 phase stacks, l1=1536, widened MLP head l2=64/l3=64 + Moves-Left Head, 1,132 FS3 king-attack features + 88 FS4G king-rank<=3 gated rule-agnostic entering-king features + bounded BNS root-mate guard + USI EnteringKingRule CSARule27/CSARule24/NoEnteringKing; PolicyNet: FS3 11,441 features l1=4096 + MB3 48,668 drop-zone-enriched SEE buckets)",
   "active_best": {
-    "generation": "fs4_v2_pfs3v2",
+    "generation": "week_g2",
     "value_net": "nets/value.nn",
-    "value_source": "fs4_v2",
-    "value_sha256": "68f16299408ff3cd5bac9ca9c76990276c4434e802f6e23cd501189468f6e447",
-    "policy_net": "nets/best/policy.nn",
-    "policy_source": "policy_fs3_v2p",
-    "policy_sha256": "5730ad2da3c7fa3a8b9aaf096bc785908886635dfe5186923b728a2190889aab"
+    "value_source": "week_g2",
+    "value_sha256": "d95b9a5d602681ef7052e427b222530f14a38a00a31efd02288af84b1ca17ebc",
+    "policy_net": "nets/policy.nn",
+    "policy_source": "week_g2",
+    "policy_sha256": "008f39e9d66d0075f9a1ed994ea70808c619862c620615deb934650098522fe7"
   },
   "generations": [
     {
@@ -2421,6 +2421,84 @@
         "note": "FukauraOu averaged 744 vs 621 nodes via deeper tree reuse on longer games; monitor on Floodgate"
       },
       "promoted": true
+    },
+    {
+      "id": "week_g1",
+      "stage": "Week-long FS4G-W1536 Gen 1 (86M 1-ply Fuka202611 Suisho + 4M 2-ply Suisho + 6M FS3-v3 DAgger 100% Fuka-relabeled, Value L1=1536 L2=64 2ep+SWA, Policy L1=4096 1.5ep+SWA)",
+      "promoted": true,
+      "self_match_4t_200ms_vs_fs3v3": {
+        "w": 46,
+        "d": 0,
+        "l": 18,
+        "score": 0.71875,
+        "elo": 162.9941306313072
+      },
+      "ext_fuka150_8t_200ms": {
+        "w": 25,
+        "d": 2,
+        "l": 37,
+        "score": 0.40625,
+        "elo": -65.92409945839687
+      }
+    },
+    {
+      "id": "week_g2",
+      "stage": "Week-long FS4G-W1536 Gen 2 (90k G1 high-Elo self-play/off-PV DAgger 100% Fuka-relabeled + 6M extra 2-ply Suisho, warm-start 2ep cosine+SWA)",
+      "value_net": "nets/value.nn",
+      "value_sha256": "d95b9a5d602681ef7052e427b222530f14a38a00a31efd02288af84b1ca17ebc",
+      "policy_net": "nets/policy.nn",
+      "policy_sha256": "008f39e9d66d0075f9a1ed994ea70808c619862c620615deb934650098522fe7",
+      "promoted": true,
+      "phase_gate": "6/6 PASS (suisho_1ply MAE 0.1213, suisho_2ply MAE 0.1299, perturb_1ply MAE 0.1169, entering_king MAE 0.0525)",
+      "self_match_4t_200ms_vs_week_g1": {
+        "w": 31,
+        "d": 3,
+        "l": 30,
+        "score": 0.5078125,
+        "elo": 5.429122875709548
+      },
+      "self_match_4t_200ms_vs_fs3v3": {
+        "w": 77,
+        "d": 0,
+        "l": 19,
+        "score": 0.8020833333333334,
+        "elo": 243.09
+      },
+      "ext_fuka150_8t_200ms": {
+        "w": 33,
+        "d": 4,
+        "l": 27,
+        "score": 0.546875,
+        "elo": 32.66801858052781
+      },
+      "ext_fuka400_8t_200ms": {
+        "w": 7,
+        "d": 1,
+        "l": 56,
+        "score": 0.1171875,
+        "elo": -350.79
+      }
+    },
+    {
+      "id": "week_g3",
+      "stage": "Week-long FS4G-W1536 Gen 3 (rejected by external gate: 3M x2 hard-mined G2 errors overfit self-play +96.5 Elo vs G2 while dropping to -112.3 Elo vs Fuka150)",
+      "value_sha256": "cba148887a7ecfb9949293236a7330909886c6c109b5dbc90ea77b4dd0b9d3ba",
+      "policy_sha256": "7f45804a490409ea9abf0b73bd55fdb92223bc9c7a9cc213c1b67febff36f055",
+      "promoted": false,
+      "self_match_4t_200ms_vs_week_g2": {
+        "w": 59,
+        "d": 4,
+        "l": 33,
+        "score": 0.6354166666666666,
+        "elo": 96.5047162641966
+      },
+      "ext_fuka150_8t_200ms": {
+        "w": 21,
+        "d": 2,
+        "l": 41,
+        "score": 0.34375,
+        "elo": -112.3306438302777
+      }
     }
   ],
   "search_tuning": {
@@ -2779,6 +2857,36 @@
       },
       "rounds": 10,
       "pairs": 160
+    },
+    "week_g2_vs_fs3v3_4t_200ms": {
+      "pairs": 48,
+      "wdl_b": [
+        77,
+        0,
+        19
+      ],
+      "score": 0.8021,
+      "elo": 243.09
+    },
+    "week_g2_vs_fuka150_8t_200ms": {
+      "pairs": 32,
+      "wdl_b": [
+        33,
+        4,
+        27
+      ],
+      "score": 0.5469,
+      "elo": 32.67
+    },
+    "week_g2_vs_fuka400_8t_200ms": {
+      "pairs": 32,
+      "wdl_b": [
+        7,
+        1,
+        56
+      ],
+      "score": 0.1172,
+      "elo": -350.79
     }
   }
 }
