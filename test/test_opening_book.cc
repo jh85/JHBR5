@@ -134,6 +134,33 @@ int main() {
         white_entry && white_entry->move == move_3c3d &&
             white_entry->eval == -45 && white_entry->depth == 7);
 
+  // BookProbeOptions: max_ply, min_depth, eval_limit
+  {
+    jhbr2::BookProbeOptions opts;
+    opts.max_ply = 1;
+    Check("max_ply allows ply <= max_ply", book.Probe(black, opts) != nullptr);
+    Check("max_ply rejects ply > max_ply", book.Probe(white, opts) == nullptr);
+  }
+  {
+    jhbr2::BookProbeOptions opts;
+    opts.min_depth = 11;
+    const auto* deep = book.Probe(black, opts);
+    Check("min_depth skips shallow higher-eval move",
+          deep && deep->move == move_7g7f && deep->depth == 12);
+    opts.min_depth = 13;
+    Check("min_depth misses when no move is deep enough",
+          book.Probe(black, opts) == nullptr);
+  }
+  {
+    jhbr2::BookProbeOptions opts;
+    opts.eval_limit = -40;
+    Check("eval_limit rejects move below threshold",
+          book.Probe(white, opts) == nullptr);
+    opts.eval_limit = -50;
+    Check("eval_limit accepts move above threshold",
+          book.Probe(white, opts) != nullptr);
+  }
+
   ShogiBoard unknown;
   unknown.SetFromSfen(
       "lnsgkgsnl/1r5b1/ppppppppp/9/9/P8/1PPPPPPPP/1B5R1/"

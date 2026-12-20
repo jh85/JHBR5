@@ -136,8 +136,10 @@ bool OpeningBook::ValidateFile(uint64_t file_size) {
   return true;
 }
 
-const BookEntry* OpeningBook::Probe(ShogiBoard& board) {
+const BookEntry* OpeningBook::Probe(ShogiBoard& board,
+                                    const BookProbeOptions& opts) {
   if (!loaded_) return nullptr;
+  if (opts.max_ply > 0 && board.ply() > opts.max_ply) return nullptr;
 
   PackedSfen target;
   if (!board.ToPackedSfen(&target)) return nullptr;
@@ -170,12 +172,15 @@ const BookEntry* OpeningBook::Probe(ShogiBoard& board) {
   for (uint16_t i = 0; i < entry.move_count; ++i) {
     YbbMoveRecord candidate;
     if (!ReadMove(entry, i, &candidate)) return nullptr;
+    if (candidate.depth < opts.min_depth) continue;
+    if (candidate.eval < opts.eval_limit) continue;
     const Move move = Move::FromRaw(candidate.move);
     const bool legal =
         std::find(legal_moves.begin(), legal_moves.end(), move) !=
         legal_moves.end();
     if (!legal) continue;
-    if (!have_best || candidate.eval > best.eval) {
+    if (!have_best || candidate.eval > best.eval ||
+        (candidate.eval == best.eval && candidate.depth > best.depth)) {
       best = candidate;
       have_best = true;
     }

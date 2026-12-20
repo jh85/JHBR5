@@ -134,6 +134,9 @@ class USIEngine {
   int time_max_extension_percent_ = 175;
   bool time_debug_ = false;
   std::string book_path_;
+  int book_max_ply_ = 0;
+  int book_min_depth_ = 0;
+  int book_eval_limit_ = -32000;
   std::string gote_exit_book_path_ = "user_book1_gote_exit.ybb";
   bool use_gote_exit_book_ = false;
   bool books_dirty_ = true;

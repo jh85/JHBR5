@@ -287,6 +287,9 @@ void USIEngine::CmdUsi() {
   Send("option name TimeMaxExtensionPercent type spin default 175 min 100 max 300");
   Send("option name TimeDebug type check default false");
   Send("option name BookFile type string default ");
+  Send("option name BookMaxPly type spin default 0 min 0 max 512");
+  Send("option name BookMinDepth type spin default 0 min 0 max 255");
+  Send("option name BookEvalLimit type spin default -32000 min -32000 max 32000");
   Send("option name UseGoteExitBook type check default false");
   Send("option name GoteExitBookFile type string default "
        "user_book1_gote_exit.ybb");
@@ -758,6 +761,24 @@ void USIEngine::RegisterOptionParsers() {
         return OptionSetResult::kSetAndLog;
       };
 
+  option_parsers_["bookmaxply"] =
+      [this](const std::string& /*name*/, const std::string& value) {
+        book_max_ply_ = std::clamp(ParseInt(value), 0, 512);
+        return OptionSetResult::kSetAndLog;
+      };
+
+  option_parsers_["bookmindepth"] =
+      [this](const std::string& /*name*/, const std::string& value) {
+        book_min_depth_ = std::clamp(ParseInt(value), 0, 255);
+        return OptionSetResult::kSetAndLog;
+      };
+
+  option_parsers_["bookevallimit"] =
+      [this](const std::string& /*name*/, const std::string& value) {
+        book_eval_limit_ = std::clamp(ParseInt(value), -32000, 32000);
+        return OptionSetResult::kSetAndLog;
+      };
+
   const auto retired_option = [this](const std::string& name,
                                      const std::string& /*value*/) {
     Log("Option " + name + " is retired and ignored");
@@ -945,7 +966,13 @@ std::optional<std::string> USIEngine::ProbeOpeningBook() {
   }
 
   if (active_book != nullptr) {
-    auto* entry = active_book->Probe(board_);
+    BookProbeOptions probe_opts;
+    if (book_choice == OpeningBookChoice::kNormal) {
+      probe_opts.max_ply = book_max_ply_;
+      probe_opts.min_depth = book_min_depth_;
+      probe_opts.eval_limit = book_eval_limit_;
+    }
+    auto* entry = active_book->Probe(board_, probe_opts);
     if (entry) {
       const std::string move_usi = entry->move.ToString();
       Log(std::string(book_choice == OpeningBookChoice::kGoteExit

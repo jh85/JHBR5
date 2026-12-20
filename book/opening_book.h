@@ -22,6 +22,12 @@ struct BookEntry {
   int depth = 0;
 };
 
+struct BookProbeOptions {
+  int max_ply = 0;          // 0 = unlimited; miss when board.ply() > max_ply.
+  int min_depth = 0;        // Skip candidate moves with depth < min_depth.
+  int eval_limit = -32000;  // Skip candidate moves with eval < eval_limit.
+};
+
 class OpeningBook {
  public:
   ~OpeningBook();
@@ -34,7 +40,8 @@ class OpeningBook {
 
   // Probe by the board's PackedSfen key. Stored ply is intentionally ignored,
   // matching JHBR2's previous text-book behavior and IgnoreBookPly=true.
-  const BookEntry* Probe(lczero::ShogiBoard& board);
+  const BookEntry* Probe(lczero::ShogiBoard& board,
+                         const BookProbeOptions& opts = {});
 
   bool is_loaded() const { return loaded_; }
   uint64_t position_count() const { return record_count_; }
