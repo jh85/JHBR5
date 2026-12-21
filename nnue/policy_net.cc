@@ -41,7 +41,11 @@ bool PolicyNet::Load(const std::string& path, std::string* err) {
 }
 
 PolicyScratch::PolicyScratch(const PolicyNet& net)
-    : net_(&net), l1_(net.l1()), acc_(net.l1()), hl_(net.l1() / 2) {}
+    : net_(&net),
+      l1_(net.l1()),
+      acc_(net.l1()),
+      hl_(net.l1() / 2),
+      hl_packed_(net.l1()) {}
 
 void PolicyScratch::ComputeHidden(const ShogiBoard& board) {
   ++expansions_;
@@ -49,11 +53,10 @@ void PolicyScratch::ComputeHidden(const ShogiBoard& board) {
   PolicyFeatures(board, &feats_);
   const size_t stride = static_cast<size_t>(l1_);
   for (int i = 0; i < feats_.n; ++i) simd::Prefetch(net_->l1_w + feats_.idx[i] * stride);
-  simd::CopyBias(acc_.data(), net_->l1_b, l1_);
-  simd::UpdateRows(acc_.data(), l1_, net_->l1_w, stride, feats_.idx, feats_.n,
-                   nullptr, 0);
+  simd::AccumulatePairwise(net_->l1_b, l1_, net_->l1_w, stride, feats_.idx,
+                           feats_.n, kQA, kPolicyShift, hl_.data());
   rows_ += static_cast<uint64_t>(feats_.n);
-  simd::PairwiseMul(acc_.data(), l1_, kQA, kPolicyShift, hl_.data());
+  simd::PackPolicyHidden(hl_.data(), l1_ / 2, hl_packed_.data());
 }
 
 int PolicyScratch::Bucket(const ShogiBoard& board, Move m) const {
@@ -65,7 +68,8 @@ float PolicyScratch::Logit(const ShogiBoard& board, Move m) const {
   const int half = l1_ / 2;
   const int bucket = Bucket(board, m);
   const int8_t* row = net_->out_w + static_cast<size_t>(bucket) * half;
-  const int32_t dot = simd::DotI16I8(hl_.data(), row, half);
+  const int32_t dot =
+      simd::DotPolicyHiddenx1(hl_.data(), hl_packed_.data(), row, half);
   const float pre = static_cast<float>(dot) / static_cast<float>(kQA * kPolicyFactor) +
                     static_cast<float>(net_->out_b[bucket]);
   return pre / static_cast<float>(kPolicyQB);
@@ -80,15 +84,42 @@ void PolicyScratch::Logits(const ShogiBoard& board, const MoveList& moves,
   const float inv_qb = 1.0f / static_cast<float>(kPolicyQB);
   int buckets[lczero::kMaxLegalMoves];
   for (int i = 0; i < n; ++i) buckets[i] = Bucket(board, moves[i]);
-  for (int i = 0; i < n; ++i) {
-    if (i + 2 < n) {
-      const int8_t* next_row =
-          net_->out_w + static_cast<size_t>(buckets[i + 2]) * half;
-      for (int off = 0; off < half; off += 64) simd::Prefetch(next_row + off);
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    if (i + 4 < n) {
+      const int p_end = (i + 8 < n) ? (i + 8) : n;
+      for (int p = i + 4; p < p_end; ++p) {
+        const int8_t* next_row =
+            net_->out_w + static_cast<size_t>(buckets[p]) * half;
+        for (int off = 0; off < half; off += 128) simd::Prefetch(next_row + off);
+      }
     }
+    const int b0 = buckets[i];
+    const int b1 = buckets[i + 1];
+    const int b2 = buckets[i + 2];
+    const int b3 = buckets[i + 3];
+    int32_t dots[4];
+    simd::DotPolicyHiddenx4(
+        hl_.data(), hl_packed_.data(),
+        net_->out_w + static_cast<size_t>(b0) * half,
+        net_->out_w + static_cast<size_t>(b1) * half,
+        net_->out_w + static_cast<size_t>(b2) * half,
+        net_->out_w + static_cast<size_t>(b3) * half,
+        half, dots);
+    logits[i] = (static_cast<float>(dots[0]) * inv_scale +
+                 static_cast<float>(net_->out_b[b0])) * inv_qb;
+    logits[i + 1] = (static_cast<float>(dots[1]) * inv_scale +
+                     static_cast<float>(net_->out_b[b1])) * inv_qb;
+    logits[i + 2] = (static_cast<float>(dots[2]) * inv_scale +
+                     static_cast<float>(net_->out_b[b2])) * inv_qb;
+    logits[i + 3] = (static_cast<float>(dots[3]) * inv_scale +
+                     static_cast<float>(net_->out_b[b3])) * inv_qb;
+  }
+  for (; i < n; ++i) {
     const int bk = buckets[i];
     const int8_t* row = net_->out_w + static_cast<size_t>(bk) * half;
-    const int32_t dot = simd::DotI16I8(hl_.data(), row, half);
+    const int32_t dot =
+        simd::DotPolicyHiddenx1(hl_.data(), hl_packed_.data(), row, half);
     const float pre = static_cast<float>(dot) * inv_scale +
                       static_cast<float>(net_->out_b[bk]);
     logits[i] = pre * inv_qb;

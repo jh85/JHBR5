@@ -52,8 +52,9 @@ class PolicyScratch {
  private:
   const PolicyNet* net_;
   int l1_;
-  AlignedBuffer<int16_t> acc_;  // [l1]
-  AlignedBuffer<int16_t> hl_;   // [l1 / 2]
+  AlignedBuffer<int16_t> acc_;        // [l1]
+  AlignedBuffer<int16_t> hl_;         // [l1 / 2]
+  AlignedBuffer<int8_t> hl_packed_;   // [l1] (lo/hi 7-bit int8 pairs for SDOT/SMMLA)
   FeatureList<kMaxActivePolicy> feats_;
   MoveBucketContext mb_ctx_{};
   uint64_t expansions_ = 0, rows_ = 0;

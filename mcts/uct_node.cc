@@ -104,21 +104,48 @@ std::unique_ptr<uct_node_t> child_node_slot_t::Reset(
 
 namespace {
 constexpr size_t kChildBytes = sizeof(child_node_t);
+constexpr ptrdiff_t kTreeMemFlushThreshold = 32768;
+
+// Buffer per-thread TreeMemory::Bytes() deltas locally so concurrent node
+// allocations/expansions do not contend on a single global atomic counter.
+struct ThreadTreeMemoryDelta {
+  ptrdiff_t pending = 0;
+  ~ThreadTreeMemoryDelta() { Flush(); }
+  void Add(ptrdiff_t delta) {
+    pending += delta;
+    if (pending >= kTreeMemFlushThreshold ||
+        pending <= -kTreeMemFlushThreshold) {
+      Flush();
+    }
+  }
+  void Flush() {
+    if (pending != 0) {
+      TreeMemory::Bytes().fetch_add(static_cast<size_t>(pending),
+                                    std::memory_order_relaxed);
+      pending = 0;
+    }
+  }
+};
+
+inline void AddTreeMemoryBytes(ptrdiff_t delta) {
+  thread_local ThreadTreeMemoryDelta tl_delta;
+  tl_delta.Add(delta);
+}
 }  // namespace
 
 std::atomic<size_t>& TreeMemory::Bytes() {
-  static std::atomic<size_t> bytes{0};
+  alignas(64) static std::atomic<size_t> bytes{0};
   return bytes;
 }
 
 uct_node_t::uct_node_t() {
-  TreeMemory::Bytes().fetch_add(sizeof(uct_node_t), std::memory_order_relaxed);
+  AddTreeMemoryBytes(static_cast<ptrdiff_t>(sizeof(uct_node_t)));
 }
 
 uct_node_t::~uct_node_t() {
-  TreeMemory::Bytes().fetch_sub(
-      sizeof(uct_node_t) + static_cast<size_t>(std::max<int>(child_num, 0)) * kChildBytes,
-      std::memory_order_relaxed);
+  AddTreeMemoryBytes(-static_cast<ptrdiff_t>(
+      sizeof(uct_node_t) +
+      static_cast<size_t>(std::max<int>(child_num, 0)) * kChildBytes));
 }
 
 void uct_node_t::ExpandNode(const lczero::ShogiBoard* board) {
@@ -127,21 +154,21 @@ void uct_node_t::ExpandNode(const lczero::ShogiBoard* board) {
 }
 
 void uct_node_t::ExpandNode(const lczero::MoveList& moves) {
-  child_num = static_cast<short>(moves.size());
-  child = std::make_unique<child_node_t[]>(child_num);
-  for (int i = 0; i < child_num; ++i) {
-    child[i].move = moves[i];
+  const size_t n = static_cast<size_t>(moves.size());
+  child_num = static_cast<short>(n);
+  child = std::make_unique<child_node_t[]>(n);
+  for (size_t i = 0; i < n; ++i) {
+    child[i].move = moves[static_cast<int>(i)];
   }
-  TreeMemory::Bytes().fetch_add(static_cast<size_t>(child_num) * kChildBytes,
-                                std::memory_order_relaxed);
+  AddTreeMemoryBytes(static_cast<ptrdiff_t>(n * kChildBytes));
 }
 
 void uct_node_t::CreateSingleChildNode(lczero::Move move) {
   if (child_num > 1) {
-    TreeMemory::Bytes().fetch_sub(static_cast<size_t>(child_num - 1) * kChildBytes,
-                                  std::memory_order_relaxed);
+    AddTreeMemoryBytes(
+        -static_cast<ptrdiff_t>(static_cast<size_t>(child_num - 1) * kChildBytes));
   } else if (child_num == 0) {
-    TreeMemory::Bytes().fetch_add(kChildBytes, std::memory_order_relaxed);
+    AddTreeMemoryBytes(static_cast<ptrdiff_t>(kChildBytes));
   }
   child_num = 1;
   child = std::make_unique<child_node_t[]>(1);
@@ -169,8 +196,8 @@ uct_node_t* uct_node_t::ReleaseChildrenExceptOne(lczero::Move move) {
         }
       }
       child = std::move(kept_child);
-      TreeMemory::Bytes().fetch_sub(static_cast<size_t>(child_num - 1) * kChildBytes,
-                                    std::memory_order_relaxed);
+      AddTreeMemoryBytes(-static_cast<ptrdiff_t>(
+          static_cast<size_t>(child_num - 1) * kChildBytes));
       child_num = 1;
       return selected;
     }

@@ -40,16 +40,61 @@ inline void PairwiseMul(const int16_t* acc, int n, int qa, int shift,
   }
 }
 
+inline void AccumulatePairwise(const int16_t* bias, int n, const int8_t* base,
+                               size_t stride, const int* adds, int n_adds,
+                               int qa, int shift, int16_t* out) {
+  const int half = n / 2;
+  for (int i = 0; i < half; ++i) {
+    int16_t lo = bias[i];
+    int16_t hi = bias[i + half];
+    for (int r = 0; r < n_adds; ++r) {
+      const int8_t* row = base + static_cast<size_t>(adds[r]) * stride;
+      lo = static_cast<int16_t>(lo + row[i]);
+      hi = static_cast<int16_t>(hi + row[i + half]);
+    }
+    const int a = std::clamp<int>(lo, 0, qa);
+    const int b = std::clamp<int>(hi, 0, qa);
+    out[i] = static_cast<int16_t>((a * b) >> shift);
+  }
+}
+
 inline int32_t DotI16I16(const int16_t* a, const int16_t* b, int n) {
   int32_t sum = 0;
   for (int i = 0; i < n; ++i) sum += static_cast<int32_t>(a[i]) * b[i];
   return sum;
 }
 
+inline void DotI16I16x4(const int16_t* a, const int16_t* b0, const int16_t* b1,
+                        const int16_t* b2, const int16_t* b3, int n,
+                        int32_t out[4]) {
+  out[0] = DotI16I16(a, b0, n);
+  out[1] = DotI16I16(a, b1, n);
+  out[2] = DotI16I16(a, b2, n);
+  out[3] = DotI16I16(a, b3, n);
+}
+
 inline int32_t DotI16I8(const int16_t* a, const int8_t* b, int n) {
   int32_t sum = 0;
   for (int i = 0; i < n; ++i) sum += static_cast<int32_t>(a[i]) * b[i];
   return sum;
+}
+
+inline void PackPolicyHidden(const int16_t* /*a*/, int /*n*/,
+                             int8_t* /*packed*/) {}
+
+inline int32_t DotPolicyHiddenx1(const int16_t* a, const int8_t* /*packed*/,
+                                 const int8_t* b, int n) {
+  return DotI16I8(a, b, n);
+}
+
+inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* /*packed*/,
+                              const int8_t* b0, const int8_t* b1,
+                              const int8_t* b2, const int8_t* b3, int n,
+                              int32_t out[4]) {
+  out[0] = DotI16I8(a, b0, n);
+  out[1] = DotI16I8(a, b1, n);
+  out[2] = DotI16I8(a, b2, n);
+  out[3] = DotI16I8(a, b3, n);
 }
 
 }  // namespace jhbr5::simd::scalar

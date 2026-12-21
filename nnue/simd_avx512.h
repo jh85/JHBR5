@@ -24,7 +24,19 @@ inline void CopyBias(int16_t*, const int16_t*, int) {}
 inline void UpdateRows(int16_t*, int, const int8_t*, size_t, const int*, int,
                        const int*, int) {}
 inline void PairwiseMul(const int16_t*, int, int, int, int16_t*) {}
+inline void AccumulatePairwise(const int16_t*, int, const int8_t*, size_t,
+                               const int*, int, int, int, int16_t*) {}
 inline int32_t DotI16I16(const int16_t*, const int16_t*, int) { return 0; }
+inline void DotI16I16x4(const int16_t*, const int16_t*, const int16_t*,
+                        const int16_t*, const int16_t*, int, int32_t[4]) {}
 inline int32_t DotI16I8(const int16_t*, const int8_t*, int) { return 0; }
+inline void PackPolicyHidden(const int16_t*, int, int8_t*) {}
+inline int32_t DotPolicyHiddenx1(const int16_t*, const int8_t*, const int8_t*,
+                                 int) {
+  return 0;
+}
+inline void DotPolicyHiddenx4(const int16_t*, const int8_t*, const int8_t*,
+                              const int8_t*, const int8_t*, const int8_t*, int,
+                              int32_t[4]) {}
 
 }  // namespace jhbr5::simd::avx512

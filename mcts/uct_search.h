@@ -213,11 +213,13 @@ class Search {
   uct_node_t* root_ = nullptr;
   bool tree_reused_ = false;
   int root_visits_before_ = 0;
-  std::atomic<bool> stop_{false};
+  // Isolate read-mostly stop flags from write-heavy atomic counters so workers
+  // do not bounce cache lines on every IsSearchActive() check.
+  alignas(64) std::atomic<bool> stop_{false};
   std::atomic<bool> adaptive_stop_{false};
   std::atomic<bool> tree_full_{false};
-  std::atomic<int> playout_count_{0};
-  std::atomic<uint64_t> evals_{0};
+  alignas(64) std::atomic<int> playout_count_{0};
+  alignas(64) std::atomic<uint64_t> evals_{0};
   std::atomic<uint64_t> expansions_{0};
   std::atomic<uint64_t> pv_mate_calls_{0};
   std::atomic<uint64_t> pv_mate_hits_{0};

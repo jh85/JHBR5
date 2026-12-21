@@ -59,6 +59,12 @@ void RunCase(int n, int seed) {
     simd::force_scalar = false;
     simd::PairwiseMul(acc_s.data(), n, 128, shift, out_v.data());
     Check(std::memcmp(out_s.data(), out_v.data(), n) == 0, "PairwiseMul", n, seed);
+
+    simd::force_scalar = true;
+    simd::AccumulatePairwise(bias.data(), n, base.data(), n, adds.data(), 20, 128, shift, out_s.data());
+    simd::force_scalar = false;
+    simd::AccumulatePairwise(bias.data(), n, base.data(), n, adds.data(), 20, 128, shift, out_v.data());
+    Check(std::memcmp(out_s.data(), out_v.data(), n) == 0, "AccumulatePairwise", n, seed);
   }
 
   simd::force_scalar = true;
@@ -67,6 +73,37 @@ void RunCase(int n, int seed) {
   simd::force_scalar = false;
   Check(simd::DotI16I16(acc_s.data(), b16.data(), n) == d1, "DotI16I16", n, seed);
   Check(simd::DotI16I8(acc_s.data(), base.data(), n) == d2, "DotI16I8", n, seed);
+
+  // 4-row batched DotI16I16x4
+  nnue::AlignedBuffer<int16_t> b16_4(static_cast<size_t>(4) * n);
+  for (size_t i = 0; i < b16_4.size(); ++i) b16_4[i] = static_cast<int16_t>(rng.Int(-32768, 32767));
+  int32_t q4_s[4], q4_v[4];
+  simd::force_scalar = true;
+  simd::DotI16I16x4(acc_s.data(), b16_4.data(), b16_4.data() + n,
+                    b16_4.data() + 2 * n, b16_4.data() + 3 * n, n, q4_s);
+  simd::force_scalar = false;
+  simd::DotI16I16x4(acc_s.data(), b16_4.data(), b16_4.data() + n,
+                    b16_4.data() + 2 * n, b16_4.data() + 3 * n, n, q4_v);
+  Check(std::memcmp(q4_s, q4_v, sizeof(q4_s)) == 0, "DotI16I16x4", n, seed);
+
+  // Packed policy hidden readout (0..4096 activations, exact SDOT/SMMLA parity)
+  nnue::AlignedBuffer<int16_t> hl(n);
+  nnue::AlignedBuffer<int8_t> hl_packed(static_cast<size_t>(2) * n);
+  for (int i = 0; i < n; ++i) hl[i] = static_cast<int16_t>(rng.Int(0, 4096));
+  simd::force_scalar = false;
+  simd::PackPolicyHidden(hl.data(), n, hl_packed.data());
+  simd::force_scalar = true;
+  const int32_t p1_s = simd::DotPolicyHiddenx1(hl.data(), hl_packed.data(), base.data(), n);
+  simd::DotPolicyHiddenx4(hl.data(), hl_packed.data(), base.data(),
+                          base.data() + n, base.data() + 2 * n,
+                          base.data() + 3 * n, n, q4_s);
+  simd::force_scalar = false;
+  const int32_t p1_v = simd::DotPolicyHiddenx1(hl.data(), hl_packed.data(), base.data(), n);
+  simd::DotPolicyHiddenx4(hl.data(), hl_packed.data(), base.data(),
+                          base.data() + n, base.data() + 2 * n,
+                          base.data() + 3 * n, n, q4_v);
+  Check(p1_s == p1_v, "DotPolicyHiddenx1", n, seed);
+  Check(std::memcmp(q4_s, q4_v, sizeof(q4_s)) == 0, "DotPolicyHiddenx4", n, seed);
 }
 
 }  // namespace

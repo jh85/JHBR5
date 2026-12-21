@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -39,21 +40,24 @@ class EvalCache {
 
   void Clear() {
     for (size_t i = 0; i < capacity_; ++i) table_[i].store(0, std::memory_order_relaxed);
-    lookups_.store(0, std::memory_order_relaxed);
-    hits_.store(0, std::memory_order_relaxed);
-    occupied_.store(0, std::memory_order_relaxed);
+    for (auto& s : shards_) {
+      s.lookups.store(0, std::memory_order_relaxed);
+      s.hits.store(0, std::memory_order_relaxed);
+      s.occupied.store(0, std::memory_order_relaxed);
+    }
   }
 
   bool Enabled() const { return capacity_ != 0; }
 
   bool Probe(uint64_t key, float* win, float* draw) {
     if (!capacity_) return false;
-    lookups_.fetch_add(1, std::memory_order_relaxed);
+    StatShard& shard = LocalShard();
+    shard.lookups.fetch_add(1, std::memory_order_relaxed);
     const uint64_t v = table_[key & (capacity_ - 1)].load(std::memory_order_relaxed);
     if (static_cast<uint32_t>(v >> 32) != Tag(key)) return false;
     *win = static_cast<float>((v >> 16) & 0xFFFF) / 65535.0f;
     *draw = static_cast<float>(v & 0xFFFF) / 65535.0f;
-    hits_.fetch_add(1, std::memory_order_relaxed);
+    shard.hits.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
 
@@ -65,25 +69,48 @@ class EvalCache {
     };
     const uint64_t v = (static_cast<uint64_t>(Tag(key)) << 32) | (q(win) << 16) | q(draw);
     auto& slot = table_[key & (capacity_ - 1)];
-    if (slot.load(std::memory_order_relaxed) == 0) occupied_.fetch_add(1, std::memory_order_relaxed);
+    if (slot.load(std::memory_order_relaxed) == 0) {
+      LocalShard().occupied.fetch_add(1, std::memory_order_relaxed);
+    }
     slot.store(v, std::memory_order_relaxed);
   }
 
   Stats GetStats() const {
     Stats s;
-    s.lookups = lookups_.load(std::memory_order_relaxed);
-    s.hits = hits_.load(std::memory_order_relaxed);
-    s.occupied = occupied_.load(std::memory_order_relaxed);
+    for (const auto& sh : shards_) {
+      s.lookups += sh.lookups.load(std::memory_order_relaxed);
+      s.hits += sh.hits.load(std::memory_order_relaxed);
+      s.occupied += sh.occupied.load(std::memory_order_relaxed);
+    }
     s.capacity = capacity_;
     return s;
   }
 
   void ResetStats() {
-    lookups_.store(0, std::memory_order_relaxed);
-    hits_.store(0, std::memory_order_relaxed);
+    for (auto& sh : shards_) {
+      sh.lookups.store(0, std::memory_order_relaxed);
+      sh.hits.store(0, std::memory_order_relaxed);
+    }
   }
 
  private:
+  static constexpr size_t kStatShards = 64;
+
+  struct alignas(64) StatShard {
+    std::atomic<uint64_t> lookups{0};
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> occupied{0};
+  };
+
+  static size_t ThreadShardIndex() {
+    static std::atomic<size_t> next_id{0};
+    thread_local const size_t id =
+        next_id.fetch_add(1, std::memory_order_relaxed) & (kStatShards - 1);
+    return id;
+  }
+
+  StatShard& LocalShard() { return shards_[ThreadShardIndex()]; }
+
   static uint32_t Tag(uint64_t key) {
     const uint32_t t = static_cast<uint32_t>(key >> 32);
     return t == 0 ? 1u : t;  // 0 marks an empty slot
@@ -91,7 +118,7 @@ class EvalCache {
 
   std::unique_ptr<std::atomic<uint64_t>[]> table_;
   size_t capacity_ = 0;
-  std::atomic<uint64_t> lookups_{0}, hits_{0}, occupied_{0};
+  alignas(64) std::array<StatShard, kStatShards> shards_;
 };
 
 }  // namespace jhbr5::nnue

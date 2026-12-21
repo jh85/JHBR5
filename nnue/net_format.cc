@@ -5,6 +5,8 @@
 
 #if defined(__SSE4_2__)
 #include <nmmintrin.h>
+#elif defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
 #endif
 
 namespace jhbr5::nnue {
@@ -48,6 +50,15 @@ uint32_t Crc32c(const void* data, size_t bytes, uint32_t crc) {
     bytes -= 8;
   }
   while (bytes--) crc = _mm_crc32_u8(crc, *p++);
+#elif defined(__ARM_FEATURE_CRC32)
+  while (bytes >= 8) {
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    crc = __crc32cd(crc, v);
+    p += 8;
+    bytes -= 8;
+  }
+  while (bytes--) crc = __crc32cb(crc, *p++);
 #else
   InitCrcTable();
   while (bytes--) crc = g_crc_table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);

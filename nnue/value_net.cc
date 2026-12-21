@@ -134,16 +134,13 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   const int n_slots = GroupBFeatures(board, &feats_b_, net_->ek_mode());
   const size_t stride = static_cast<size_t>(l1_);
   for (int i = 0; i < feats_b_.n; ++i) simd::Prefetch(net_->b_w + feats_b_.idx[i] * stride);
-  int16_t* acc_b = acc_b_.data();
-  simd::CopyBias(acc_b, net_->b_b, l1_);
-  simd::UpdateRows(acc_b, l1_, net_->b_w, stride, feats_b_.idx, feats_b_.n, nullptr, 0);
-  rows_b_ += static_cast<uint64_t>(feats_b_.n);
-
   const int half = l1_ / 2;
   int16_t* act = act_.data();
   simd::PairwiseMul(acc_us, l1_, kQA, 0, act);
   simd::PairwiseMul(acc_them, l1_, kQA, 0, act + half);
-  simd::PairwiseMul(acc_b, l1_, kQA, 0, act + 2 * half);
+  simd::AccumulatePairwise(net_->b_b, l1_, net_->b_w, stride, feats_b_.idx,
+                           feats_b_.n, kQA, 0, act + 2 * half);
+  rows_b_ += static_cast<uint64_t>(feats_b_.n);
 
   const int stack = ValueBucket(board);
   const int n2 = 3 * half;
@@ -159,7 +156,23 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   const float inv_qa2 = 1.0f / static_cast<float>(kQA * kQA);
   const float inv_qb = 1.0f / static_cast<float>(net_->qb());
   float sx[kMaxValueL2];
-  for (int j = 0; j < l2; ++j) {
+  int j = 0;
+  for (; j + 4 <= l2; j += 4) {
+    int32_t s[4];
+    simd::DotI16I16x4(act,
+                      l2_w + static_cast<size_t>(j) * n2,
+                      l2_w + static_cast<size_t>(j + 1) * n2,
+                      l2_w + static_cast<size_t>(j + 2) * n2,
+                      l2_w + static_cast<size_t>(j + 3) * n2,
+                      n2, s);
+    for (int k = 0; k < 4; ++k) {
+      const float x =
+          (static_cast<float>(s[k]) * inv_qa2 + static_cast<float>(l2_b[j + k])) *
+          inv_qb;
+      sx[j + k] = SCReLU(x);
+    }
+  }
+  for (; j < l2; ++j) {
     const int32_t s = simd::DotI16I16(l2_w + static_cast<size_t>(j) * n2, act, n2);
     const float x = (static_cast<float>(s) * inv_qa2 + static_cast<float>(l2_b[j])) * inv_qb;
     sx[j] = SCReLU(x);

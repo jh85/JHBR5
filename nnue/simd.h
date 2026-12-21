@@ -44,7 +44,13 @@ inline const char* BackendName() {
 #elif defined(JHBR5_SIMD_AVX512)
   return "avx512";
 #elif defined(JHBR5_SIMD_NEON)
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+  return "neon-i8mm";
+#elif defined(__ARM_FEATURE_DOTPROD)
+  return "neon-dotprod";
+#else
   return "neon";
+#endif
 #else
   return "scalar";
 #endif
@@ -73,15 +79,60 @@ inline void PairwiseMul(const int16_t* acc, int n, int qa, int shift,
   JHBR5_SIMD_NS::PairwiseMul(acc, n, qa, shift, out);
 }
 
+// Fused CopyBias + UpdateRows (adds only) + PairwiseMul for scratch accumulators.
+inline void AccumulatePairwise(const int16_t* bias, int n, const int8_t* base,
+                               size_t stride, const int* adds, int n_adds,
+                               int qa, int shift, int16_t* out) {
+  if (force_scalar) {
+    return scalar::AccumulatePairwise(bias, n, base, stride, adds, n_adds, qa,
+                                      shift, out);
+  }
+  JHBR5_SIMD_NS::AccumulatePairwise(bias, n, base, stride, adds, n_adds, qa,
+                                    shift, out);
+}
+
 // sum_i a[i]*b[i] as int32 (no overflow protection: callers size the scales)
 inline int32_t DotI16I16(const int16_t* a, const int16_t* b, int n) {
   if (force_scalar) return scalar::DotI16I16(a, b, n);
   return JHBR5_SIMD_NS::DotI16I16(a, b, n);
 }
 
+inline void DotI16I16x4(const int16_t* a, const int16_t* b0, const int16_t* b1,
+                        const int16_t* b2, const int16_t* b3, int n,
+                        int32_t out[4]) {
+  if (force_scalar) {
+    return scalar::DotI16I16x4(a, b0, b1, b2, b3, n, out);
+  }
+  JHBR5_SIMD_NS::DotI16I16x4(a, b0, b1, b2, b3, n, out);
+}
+
 inline int32_t DotI16I8(const int16_t* a, const int8_t* b, int n) {
   if (force_scalar) return scalar::DotI16I8(a, b, n);
   return JHBR5_SIMD_NS::DotI16I8(a, b, n);
+}
+
+// Bit-exact packing and readout for bounded non-negative int16 activations
+// (0 <= a[i] <= 16383, e.g. PolicyNet hidden vector [0..4096]). `packed` must
+// have capacity at least 2*n bytes (64-byte aligned).
+inline void PackPolicyHidden(const int16_t* a, int n, int8_t* packed) {
+  if (force_scalar) return scalar::PackPolicyHidden(a, n, packed);
+  JHBR5_SIMD_NS::PackPolicyHidden(a, n, packed);
+}
+
+inline int32_t DotPolicyHiddenx1(const int16_t* a, const int8_t* packed,
+                                 const int8_t* b, int n) {
+  if (force_scalar) return scalar::DotPolicyHiddenx1(a, packed, b, n);
+  return JHBR5_SIMD_NS::DotPolicyHiddenx1(a, packed, b, n);
+}
+
+inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* packed,
+                              const int8_t* b0, const int8_t* b1,
+                              const int8_t* b2, const int8_t* b3, int n,
+                              int32_t out[4]) {
+  if (force_scalar) {
+    return scalar::DotPolicyHiddenx4(a, packed, b0, b1, b2, b3, n, out);
+  }
+  JHBR5_SIMD_NS::DotPolicyHiddenx4(a, packed, b0, b1, b2, b3, n, out);
 }
 
 inline void Prefetch(const void* p) {

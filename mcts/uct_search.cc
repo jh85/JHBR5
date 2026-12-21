@@ -170,6 +170,8 @@ class UCTSearcher {
   jhbr5::nnue::Evaluator evaluator_;
   std::vector<float> logits_;
   std::unique_ptr<jhbr2::MateBnsSolver> pv_mate_bns_;
+  uint64_t local_evals_ = 0;
+  uint64_t local_expansions_ = 0;
   std::thread handle_;
 };
 
@@ -499,7 +501,7 @@ float UCTSearcher::EvaluateLeaf(const ShogiBoard& board, float* raw_q_out) {
   const uint64_t key = board.Hash();
   if (!owner_->eval_cache_.Probe(key, &raw_q, &mlh_slot)) {
     jhbr5::nnue::Wdl wdl = evaluator_.Evaluate(board);
-    owner_->evals_.fetch_add(1, std::memory_order_relaxed);
+    ++local_evals_;
     if (cfg.draw_scale != 0.0f || cfg.draw_quadratic != 0.0f) {
       // Monty "sharpness": inflate the draw share (MONTY_NOTES.md 2.4).
       const float adj = std::max(
@@ -672,7 +674,7 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
         current->ExpandNode(moves);
         ComputePriors(*board, current, moves, parent, depth);
         current->SetExpanded();
-        owner_->expansions_.fetch_add(1, std::memory_order_relaxed);
+        ++local_expansions_;
       }
     }
   }
@@ -752,7 +754,28 @@ void UCTSearcher::ParallelUctSearch() {
   ShogiBoard board = owner_->root_board_;
   visitor_t visitor;
   const size_t tree_limit_bytes = owner_->config_.tree_memory_mb * 1024 * 1024;
+  const int playout_batch = owner_->config_.max_nodes >= 10000 ? 16 : 1;
+  int local_playouts = 0;
   int iterations = 0;
+  local_evals_ = 0;
+  local_expansions_ = 0;
+
+  auto flush_stats = [&]() {
+    if (local_playouts > 0) {
+      owner_->playout_count_.fetch_add(local_playouts,
+                                       std::memory_order_relaxed);
+      local_playouts = 0;
+    }
+    if (local_evals_ > 0) {
+      owner_->evals_.fetch_add(local_evals_, std::memory_order_relaxed);
+      local_evals_ = 0;
+    }
+    if (local_expansions_ > 0) {
+      owner_->expansions_.fetch_add(local_expansions_,
+                                    std::memory_order_relaxed);
+      local_expansions_ = 0;
+    }
+  };
 
   auto unwind = [](const std::vector<trajectory_t>& path) {
     for (auto it = path.rbegin(); it != path.rend(); ++it) {
@@ -770,7 +793,11 @@ void UCTSearcher::ParallelUctSearch() {
       unwind(visitor.trajectories);
       continue;
     }
-    owner_->playout_count_.fetch_add(1, std::memory_order_acq_rel);
+    if (++local_playouts >= playout_batch) {
+      owner_->playout_count_.fetch_add(local_playouts,
+                                       std::memory_order_relaxed);
+      local_playouts = 0;
+    }
 
     // Value for the player who traversed the last edge.
     const float edge_value = status == PlayoutStatus::kTerminal
@@ -784,13 +811,18 @@ void UCTSearcher::ParallelUctSearch() {
     if (owner_->config_.use_butterfly) UpdateButterfly(visitor, edge_value);
 
     if ((++iterations & 63) == 0) {
-      if (tree_limit_bytes > 0 && TreeMemory::Bytes().load(std::memory_order_relaxed) > tree_limit_bytes) {
+      flush_stats();
+      const ptrdiff_t used_bytes = static_cast<ptrdiff_t>(
+          TreeMemory::Bytes().load(std::memory_order_relaxed));
+      if (tree_limit_bytes > 0 &&
+          used_bytes > static_cast<ptrdiff_t>(tree_limit_bytes)) {
         owner_->tree_full_.store(true, std::memory_order_release);
       }
       owner_->MaybeOutputInfo();
       owner_->MaybeManageTime();
     }
   }
+  flush_stats();
 }
 
 // ---------------------------------------------------------------------------

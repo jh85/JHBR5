@@ -1,4 +1,5 @@
-// JHBR5 NNUE — ARM64 NEON kernels. Semantics: see simd_scalar.h.
+// JHBR5 NNUE — ARM64 NEON kernels (with optional ARMv8.2+ dotprod / i8mm).
+// Semantics: see simd_scalar.h.
 
 #pragma once
 
@@ -118,6 +119,78 @@ inline void PairwiseMul(const int16_t* acc, int n, int qa, int shift,
   }
 }
 
+// Fused CopyBias + UpdateRows(adds only) + PairwiseMul using dual-half tiles:
+// 8 registers for [t..t+64) and 8 registers for [half+t..half+t+64) = 16 regs.
+// Eliminates all intermediate accumulator loads/stores for scratch accumulators.
+inline void AccumulatePairwise(const int16_t* bias, int n, const int8_t* base,
+                               size_t stride, const int* adds, int n_adds,
+                               int qa, int shift, int16_t* out) {
+  const int half = n / 2;
+  const int16x8_t zero = vdupq_n_s16(0);
+  const int16x8_t qav = vdupq_n_s16(static_cast<int16_t>(qa));
+  const int16x8_t neg_shift = vdupq_n_s16(static_cast<int16_t>(-shift));
+  int t = 0;
+  for (; t + 64 <= half; t += 64) {
+    int16x8_t lo[8], hi[8];
+    for (int k = 0; k < 8; ++k) {
+      lo[k] = vld1q_s16(bias + t + 8 * k);
+      hi[k] = vld1q_s16(bias + half + t + 8 * k);
+    }
+    for (int r = 0; r < n_adds; ++r) {
+      const int8_t* row_lo = base + static_cast<size_t>(adds[r]) * stride + t;
+      const int8_t* row_hi = row_lo + half;
+      for (int j = 0; j < 4; ++j) {
+        const int8x16_t wl = vld1q_s8(row_lo + 16 * j);
+        const int8x16_t wh = vld1q_s8(row_hi + 16 * j);
+        lo[2 * j] = vaddw_s8(lo[2 * j], vget_low_s8(wl));
+        lo[2 * j + 1] = vaddw_high_s8(lo[2 * j + 1], wl);
+        hi[2 * j] = vaddw_s8(hi[2 * j], vget_low_s8(wh));
+        hi[2 * j + 1] = vaddw_high_s8(hi[2 * j + 1], wh);
+      }
+    }
+    if (shift == 0) {
+      for (int k = 0; k < 8; ++k) {
+        const int16x8_t a = vmaxq_s16(vminq_s16(lo[k], qav), zero);
+        const int16x8_t b = vmaxq_s16(vminq_s16(hi[k], qav), zero);
+        vst1q_s16(out + t + 8 * k, vmulq_s16(a, b));
+      }
+    } else {
+      for (int k = 0; k < 8; ++k) {
+        const int16x8_t a = vmaxq_s16(vminq_s16(lo[k], qav), zero);
+        const int16x8_t b = vmaxq_s16(vminq_s16(hi[k], qav), zero);
+        vst1q_s16(out + t + 8 * k, vshlq_s16(vmulq_s16(a, b), neg_shift));
+      }
+    }
+  }
+  for (; t < half; t += 16) {
+    int16x8_t lo0 = vld1q_s16(bias + t);
+    int16x8_t lo1 = vld1q_s16(bias + t + 8);
+    int16x8_t hi0 = vld1q_s16(bias + half + t);
+    int16x8_t hi1 = vld1q_s16(bias + half + t + 8);
+    for (int r = 0; r < n_adds; ++r) {
+      const int8_t* row_lo = base + static_cast<size_t>(adds[r]) * stride + t;
+      const int8x16_t wl = vld1q_s8(row_lo);
+      const int8x16_t wh = vld1q_s8(row_lo + half);
+      lo0 = vaddw_s8(lo0, vget_low_s8(wl));
+      lo1 = vaddw_high_s8(lo1, wl);
+      hi0 = vaddw_s8(hi0, vget_low_s8(wh));
+      hi1 = vaddw_high_s8(hi1, wh);
+    }
+    const int16x8_t a0 = vmaxq_s16(vminq_s16(lo0, qav), zero);
+    const int16x8_t b0 = vmaxq_s16(vminq_s16(hi0, qav), zero);
+    const int16x8_t a1 = vmaxq_s16(vminq_s16(lo1, qav), zero);
+    const int16x8_t b1 = vmaxq_s16(vminq_s16(hi1, qav), zero);
+    int16x8_t p0 = vmulq_s16(a0, b0);
+    int16x8_t p1 = vmulq_s16(a1, b1);
+    if (shift != 0) {
+      p0 = vshlq_s16(p0, neg_shift);
+      p1 = vshlq_s16(p1, neg_shift);
+    }
+    vst1q_s16(out + t, p0);
+    vst1q_s16(out + t + 8, p1);
+  }
+}
+
 inline int32_t DotI16I16(const int16_t* a, const int16_t* b, int n) {
   int32x4_t s0 = vdupq_n_s32(0);
   int32x4_t s1 = vdupq_n_s32(0);
@@ -142,6 +215,54 @@ inline int32_t DotI16I16(const int16_t* a, const int16_t* b, int n) {
     s3 = vmlal_high_s16(s3, a3, b3);
   }
   return vaddvq_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)));
+}
+
+// 4-row batched DotI16I16: loads `a` once per 4 weight rows (ValueNet L2).
+inline void DotI16I16x4(const int16_t* a, const int16_t* b0, const int16_t* b1,
+                        const int16_t* b2, const int16_t* b3, int n,
+                        int32_t out[4]) {
+  int32x4_t s0a = vdupq_n_s32(0), s0b = vdupq_n_s32(0);
+  int32x4_t s1a = vdupq_n_s32(0), s1b = vdupq_n_s32(0);
+  int32x4_t s2a = vdupq_n_s32(0), s2b = vdupq_n_s32(0);
+  int32x4_t s3a = vdupq_n_s32(0), s3b = vdupq_n_s32(0);
+  for (int i = 0; i < n; i += 16) {
+    const int16x8_t a0 = vld1q_s16(a + i);
+    const int16x8_t a1 = vld1q_s16(a + i + 8);
+    const int16x4_t a0_lo = vget_low_s16(a0);
+    const int16x4_t a1_lo = vget_low_s16(a1);
+
+    const int16x8_t w00 = vld1q_s16(b0 + i);
+    const int16x8_t w01 = vld1q_s16(b0 + i + 8);
+    s0a = vmlal_s16(s0a, a0_lo, vget_low_s16(w00));
+    s0b = vmlal_high_s16(s0b, a0, w00);
+    s0a = vmlal_s16(s0a, a1_lo, vget_low_s16(w01));
+    s0b = vmlal_high_s16(s0b, a1, w01);
+
+    const int16x8_t w10 = vld1q_s16(b1 + i);
+    const int16x8_t w11 = vld1q_s16(b1 + i + 8);
+    s1a = vmlal_s16(s1a, a0_lo, vget_low_s16(w10));
+    s1b = vmlal_high_s16(s1b, a0, w10);
+    s1a = vmlal_s16(s1a, a1_lo, vget_low_s16(w11));
+    s1b = vmlal_high_s16(s1b, a1, w11);
+
+    const int16x8_t w20 = vld1q_s16(b2 + i);
+    const int16x8_t w21 = vld1q_s16(b2 + i + 8);
+    s2a = vmlal_s16(s2a, a0_lo, vget_low_s16(w20));
+    s2b = vmlal_high_s16(s2b, a0, w20);
+    s2a = vmlal_s16(s2a, a1_lo, vget_low_s16(w21));
+    s2b = vmlal_high_s16(s2b, a1, w21);
+
+    const int16x8_t w30 = vld1q_s16(b3 + i);
+    const int16x8_t w31 = vld1q_s16(b3 + i + 8);
+    s3a = vmlal_s16(s3a, a0_lo, vget_low_s16(w30));
+    s3b = vmlal_high_s16(s3b, a0, w30);
+    s3a = vmlal_s16(s3a, a1_lo, vget_low_s16(w31));
+    s3b = vmlal_high_s16(s3b, a1, w31);
+  }
+  out[0] = vaddvq_s32(vaddq_s32(s0a, s0b));
+  out[1] = vaddvq_s32(vaddq_s32(s1a, s1b));
+  out[2] = vaddvq_s32(vaddq_s32(s2a, s2b));
+  out[3] = vaddvq_s32(vaddq_s32(s3a, s3b));
 }
 
 inline int32_t DotI16I8(const int16_t* a, const int8_t* b, int n) {
@@ -171,5 +292,190 @@ inline int32_t DotI16I8(const int16_t* a, const int8_t* b, int n) {
   }
   return vaddvq_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)));
 }
+
+// Bit-exact PolicyNet hidden packing + batched readout:
+// Policy hidden values satisfy 0 <= a[i] <= 4096 (<= 16383 = 14 bits), so
+// a[i] == (a[i] & 0x7F) + 128 * (a[i] >> 7) with both halves in [0, 127],
+// fitting signed int8_t with zero loss.
+// Packed layout: each 8 elements become one 16-byte block [lo[0..7], hi[0..7]],
+// directly matching SMMLA's 2x8 int8 LHS matrix (and unpackable for SDOT).
+#if defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD)
+
+inline void PackPolicyHidden(const int16_t* a, int n, int8_t* packed) {
+  const int16x8_t mask = vdupq_n_s16(0x7F);
+  for (int i = 0; i < n; i += 16) {
+    const int16x8_t v0 = vld1q_s16(a + i);
+    const int16x8_t v1 = vld1q_s16(a + i + 8);
+    const int8x8_t lo0 = vmovn_s16(vandq_s16(v0, mask));
+    const int8x8_t hi0 = vmovn_s16(vshrq_n_s16(v0, 7));
+    const int8x8_t lo1 = vmovn_s16(vandq_s16(v1, mask));
+    const int8x8_t hi1 = vmovn_s16(vshrq_n_s16(v1, 7));
+    vst1q_s8(packed + 2 * i, vcombine_s8(lo0, hi0));
+    vst1q_s8(packed + 2 * i + 16, vcombine_s8(lo1, hi1));
+  }
+}
+
+inline int32_t DotPolicyHiddenx1(const int16_t* /*a*/, const int8_t* packed,
+                                 const int8_t* b, int n) {
+  int32x4_t s_lo0 = vdupq_n_s32(0), s_hi0 = vdupq_n_s32(0);
+  int32x4_t s_lo1 = vdupq_n_s32(0), s_hi1 = vdupq_n_s32(0);
+  for (int i = 0; i < n; i += 32) {
+    const int64x2_t p0 = vreinterpretq_s64_s8(vld1q_s8(packed + 2 * i));
+    const int64x2_t p1 = vreinterpretq_s64_s8(vld1q_s8(packed + 2 * i + 16));
+    const int64x2_t p2 = vreinterpretq_s64_s8(vld1q_s8(packed + 2 * i + 32));
+    const int64x2_t p3 = vreinterpretq_s64_s8(vld1q_s8(packed + 2 * i + 48));
+    const int8x16_t lo0 = vreinterpretq_s8_s64(vzip1q_s64(p0, p1));
+    const int8x16_t hi0 = vreinterpretq_s8_s64(vzip2q_s64(p0, p1));
+    const int8x16_t lo1 = vreinterpretq_s8_s64(vzip1q_s64(p2, p3));
+    const int8x16_t hi1 = vreinterpretq_s8_s64(vzip2q_s64(p2, p3));
+    const int8x16_t w0 = vld1q_s8(b + i);
+    const int8x16_t w1 = vld1q_s8(b + i + 16);
+    s_lo0 = vdotq_s32(s_lo0, lo0, w0);
+    s_hi0 = vdotq_s32(s_hi0, hi0, w0);
+    s_lo1 = vdotq_s32(s_lo1, lo1, w1);
+    s_hi1 = vdotq_s32(s_hi1, hi1, w1);
+  }
+  const int32_t lo = vaddvq_s32(vaddq_s32(s_lo0, s_lo1));
+  const int32_t hi = vaddvq_s32(vaddq_s32(s_hi0, s_hi1));
+  return lo + hi * 128;
+}
+
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+
+// 4-move batched exact readout via ARMv8.6 i8mm SMMLA (32 int8 MACs/instr):
+// Each SMMLA multiplies 2x8 [lo, hi] against 8x2 [w_even, w_odd] into a 2x2
+// int32 accumulator [lo.w_even, lo.w_odd, hi.w_even, hi.w_odd].
+inline void DotPolicyHiddenx4(const int16_t* /*a*/, const int8_t* packed,
+                              const int8_t* b0, const int8_t* b1,
+                              const int8_t* b2, const int8_t* b3, int n,
+                              int32_t out[4]) {
+  int32x4_t acc01_0 = vdupq_n_s32(0), acc01_1 = vdupq_n_s32(0);
+  int32x4_t acc23_0 = vdupq_n_s32(0), acc23_1 = vdupq_n_s32(0);
+  for (int i = 0; i < n; i += 16) {
+    const int8x16_t lhs0 = vld1q_s8(packed + 2 * i);
+    const int8x16_t lhs1 = vld1q_s8(packed + 2 * i + 16);
+
+    const int64x2_t w0 = vreinterpretq_s64_s8(vld1q_s8(b0 + i));
+    const int64x2_t w1 = vreinterpretq_s64_s8(vld1q_s8(b1 + i));
+    const int64x2_t w2 = vreinterpretq_s64_s8(vld1q_s8(b2 + i));
+    const int64x2_t w3 = vreinterpretq_s64_s8(vld1q_s8(b3 + i));
+
+    const int8x16_t rhs01_0 = vreinterpretq_s8_s64(vzip1q_s64(w0, w1));
+    const int8x16_t rhs01_1 = vreinterpretq_s8_s64(vzip2q_s64(w0, w1));
+    const int8x16_t rhs23_0 = vreinterpretq_s8_s64(vzip1q_s64(w2, w3));
+    const int8x16_t rhs23_1 = vreinterpretq_s8_s64(vzip2q_s64(w2, w3));
+
+    acc01_0 = vmmlaq_s32(acc01_0, lhs0, rhs01_0);
+    acc01_1 = vmmlaq_s32(acc01_1, lhs1, rhs01_1);
+    acc23_0 = vmmlaq_s32(acc23_0, lhs0, rhs23_0);
+    acc23_1 = vmmlaq_s32(acc23_1, lhs1, rhs23_1);
+  }
+  const int32x4_t s01 = vaddq_s32(acc01_0, acc01_1);
+  const int32x4_t s23 = vaddq_s32(acc23_0, acc23_1);
+  out[0] = vgetq_lane_s32(s01, 0) + vgetq_lane_s32(s01, 2) * 128;
+  out[1] = vgetq_lane_s32(s01, 1) + vgetq_lane_s32(s01, 3) * 128;
+  out[2] = vgetq_lane_s32(s23, 0) + vgetq_lane_s32(s23, 2) * 128;
+  out[3] = vgetq_lane_s32(s23, 1) + vgetq_lane_s32(s23, 3) * 128;
+}
+
+#else  // __ARM_FEATURE_DOTPROD without i8mm
+
+inline void DotPolicyHiddenx4(const int16_t* /*a*/, const int8_t* packed,
+                              const int8_t* b0, const int8_t* b1,
+                              const int8_t* b2, const int8_t* b3, int n,
+                              int32_t out[4]) {
+  int32x4_t lo0 = vdupq_n_s32(0), hi0 = vdupq_n_s32(0);
+  int32x4_t lo1 = vdupq_n_s32(0), hi1 = vdupq_n_s32(0);
+  int32x4_t lo2 = vdupq_n_s32(0), hi2 = vdupq_n_s32(0);
+  int32x4_t lo3 = vdupq_n_s32(0), hi3 = vdupq_n_s32(0);
+  for (int i = 0; i < n; i += 16) {
+    const int64x2_t p0 = vreinterpretq_s64_s8(vld1q_s8(packed + 2 * i));
+    const int64x2_t p1 = vreinterpretq_s64_s8(vld1q_s8(packed + 2 * i + 16));
+    const int8x16_t alo = vreinterpretq_s8_s64(vzip1q_s64(p0, p1));
+    const int8x16_t ahi = vreinterpretq_s8_s64(vzip2q_s64(p0, p1));
+    const int8x16_t w0 = vld1q_s8(b0 + i);
+    const int8x16_t w1 = vld1q_s8(b1 + i);
+    const int8x16_t w2 = vld1q_s8(b2 + i);
+    const int8x16_t w3 = vld1q_s8(b3 + i);
+    lo0 = vdotq_s32(lo0, alo, w0);
+    hi0 = vdotq_s32(hi0, ahi, w0);
+    lo1 = vdotq_s32(lo1, alo, w1);
+    hi1 = vdotq_s32(hi1, ahi, w1);
+    lo2 = vdotq_s32(lo2, alo, w2);
+    hi2 = vdotq_s32(hi2, ahi, w2);
+    lo3 = vdotq_s32(lo3, alo, w3);
+    hi3 = vdotq_s32(hi3, ahi, w3);
+  }
+  out[0] = vaddvq_s32(lo0) + vaddvq_s32(hi0) * 128;
+  out[1] = vaddvq_s32(lo1) + vaddvq_s32(hi1) * 128;
+  out[2] = vaddvq_s32(lo2) + vaddvq_s32(hi2) * 128;
+  out[3] = vaddvq_s32(lo3) + vaddvq_s32(hi3) * 128;
+}
+
+#endif  // __ARM_FEATURE_MATMUL_INT8
+
+#else  // Base ARMv8.0 NEON (no dotprod/i8mm)
+
+inline void PackPolicyHidden(const int16_t* /*a*/, int /*n*/,
+                             int8_t* /*packed*/) {}
+
+inline int32_t DotPolicyHiddenx1(const int16_t* a, const int8_t* /*packed*/,
+                                 const int8_t* b, int n) {
+  return DotI16I8(a, b, n);
+}
+
+inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* /*packed*/,
+                              const int8_t* b0, const int8_t* b1,
+                              const int8_t* b2, const int8_t* b3, int n,
+                              int32_t out[4]) {
+  int32x4_t s0a = vdupq_n_s32(0), s0b = vdupq_n_s32(0);
+  int32x4_t s1a = vdupq_n_s32(0), s1b = vdupq_n_s32(0);
+  int32x4_t s2a = vdupq_n_s32(0), s2b = vdupq_n_s32(0);
+  int32x4_t s3a = vdupq_n_s32(0), s3b = vdupq_n_s32(0);
+  for (int i = 0; i < n; i += 16) {
+    const int16x8_t a0 = vld1q_s16(a + i);
+    const int16x8_t a1 = vld1q_s16(a + i + 8);
+    const int16x4_t a0_lo = vget_low_s16(a0);
+    const int16x4_t a1_lo = vget_low_s16(a1);
+
+    const int8x16_t r0 = vld1q_s8(b0 + i);
+    const int16x8_t w00 = vmovl_s8(vget_low_s8(r0));
+    const int16x8_t w01 = vmovl_high_s8(r0);
+    s0a = vmlal_s16(s0a, a0_lo, vget_low_s16(w00));
+    s0b = vmlal_high_s16(s0b, a0, w00);
+    s0a = vmlal_s16(s0a, a1_lo, vget_low_s16(w01));
+    s0b = vmlal_high_s16(s0b, a1, w01);
+
+    const int8x16_t r1 = vld1q_s8(b1 + i);
+    const int16x8_t w10 = vmovl_s8(vget_low_s8(r1));
+    const int16x8_t w11 = vmovl_high_s8(r1);
+    s1a = vmlal_s16(s1a, a0_lo, vget_low_s16(w10));
+    s1b = vmlal_high_s16(s1b, a0, w10);
+    s1a = vmlal_s16(s1a, a1_lo, vget_low_s16(w11));
+    s1b = vmlal_high_s16(s1b, a1, w11);
+
+    const int8x16_t r2 = vld1q_s8(b2 + i);
+    const int16x8_t w20 = vmovl_s8(vget_low_s8(r2));
+    const int16x8_t w21 = vmovl_high_s8(r2);
+    s2a = vmlal_s16(s2a, a0_lo, vget_low_s16(w20));
+    s2b = vmlal_high_s16(s2b, a0, w20);
+    s2a = vmlal_s16(s2a, a1_lo, vget_low_s16(w21));
+    s2b = vmlal_high_s16(s2b, a1, w21);
+
+    const int8x16_t r3 = vld1q_s8(b3 + i);
+    const int16x8_t w30 = vmovl_s8(vget_low_s8(r3));
+    const int16x8_t w31 = vmovl_high_s8(r3);
+    s3a = vmlal_s16(s3a, a0_lo, vget_low_s16(w30));
+    s3b = vmlal_high_s16(s3b, a0, w30);
+    s3a = vmlal_s16(s3a, a1_lo, vget_low_s16(w31));
+    s3b = vmlal_high_s16(s3b, a1, w31);
+  }
+  out[0] = vaddvq_s32(vaddq_s32(s0a, s0b));
+  out[1] = vaddvq_s32(vaddq_s32(s1a, s1b));
+  out[2] = vaddvq_s32(vaddq_s32(s2a, s2b));
+  out[3] = vaddvq_s32(vaddq_s32(s3a, s3b));
+}
+
+#endif
 
 }  // namespace jhbr5::simd::neon
