@@ -122,6 +122,15 @@ bool NetFile::HasTensor(const char* name) const {
   return false;
 }
 
+bool NetFile::HasTensor(const char* name, DType dtype) const {
+  for (const TensorDesc& d : descs_) {
+    if (std::strncmp(d.name, name, sizeof(d.name)) == 0) {
+      return static_cast<DType>(d.dtype) == dtype;
+    }
+  }
+  return false;
+}
+
 const void* NetFile::Tensor(const char* name, DType dtype,
                             std::vector<uint64_t> shape, std::string* err) const {
   for (const TensorDesc& d : descs_) {

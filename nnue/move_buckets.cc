@@ -236,4 +236,131 @@ int MoveBucketSee(const ShogiBoard& board, Move m) {
   return MoveBucket(board, m) + (MoveSeeGood(board, m) ? kNumBuckets : 0);
 }
 
+namespace {
+
+Bitboard AllAttacks(const ShogiBoard& board, Color c, Bitboard occ) {
+  Bitboard att = Bitboard::Zero();
+  Bitboard pcs = board.pieces(c);
+  while (pcs.Any()) {
+    const Square sq = pcs.Pop();
+    const PieceType pt = board.piece_on(sq).GetType();
+    att = att | board.PieceAttacks(pt, c, sq, occ);
+  }
+  return att;
+}
+
+}  // namespace
+
+MoveTacticalContext MakeMoveTacticalContext(const ShogiBoard& board,
+                                            const MoveBucketContext& ctx) {
+  MoveTacticalContext tact;
+  const Color stm = ctx.stm;
+  const Color them = ~stm;
+  tact.own_attacks = AllAttacks(board, stm, ctx.occ);
+  tact.enemy_attacks = AllAttacks(board, them, ctx.occ);
+  tact.enemy_majors = board.pieces(them, lczero::kRook) |
+                      board.pieces(them, lczero::kDragon) |
+                      board.pieces(them, lczero::kBishop) |
+                      board.pieces(them, lczero::kHorse);
+  tact.enemy_golds_silvers = board.pieces(them, lczero::kGold) |
+                             board.pieces(them, lczero::kSilver) |
+                             board.pieces(them, lczero::kProPawn) |
+                             board.pieces(them, lczero::kProLance) |
+                             board.pieces(them, lczero::kProKnight) |
+                             board.pieces(them, lczero::kProSilver);
+  Bitboard enemy_king_bb = Bitboard::Zero();
+  if (ctx.enemy_king.IsValid()) enemy_king_bb.Set(ctx.enemy_king);
+  tact.enemy_undefended =
+      board.pieces(them) & ~tact.enemy_attacks & ~enemy_king_bb;
+  tact.enemy_fork_targets =
+      enemy_king_bb | tact.enemy_majors | tact.enemy_golds_silvers;
+
+  if (ctx.own_king.IsValid()) {
+    const int ok = ctx.own_king.as_idx();
+    const Bitboard zero = Bitboard::Zero();
+    const Bitboard enemy_bishops =
+        board.pieces(them, lczero::kBishop) | board.pieces(them, lczero::kHorse);
+    const Bitboard enemy_rooks =
+        board.pieces(them, lczero::kRook) | board.pieces(them, lczero::kDragon);
+    const Bitboard enemy_lances = board.pieces(them, lczero::kLance);
+    Bitboard sliders =
+        (lczero::ShogiTables::BishopEffect(ctx.own_king, zero) & enemy_bishops) |
+        (lczero::ShogiTables::RookEffect(ctx.own_king, zero) & enemy_rooks) |
+        (lczero::ShogiTables::LanceEffect(stm, ctx.own_king, zero) & enemy_lances);
+    while (sliders.Any()) {
+      const Square ssq = sliders.Pop();
+      const Bitboard between = lczero::ShogiTables::BetweenBB[ok][ssq.as_idx()];
+      if ((between & ctx.occ).PopCount() <= 1) {
+        tact.own_king_danger_rays = tact.own_king_danger_rays | between;
+      }
+    }
+  }
+  return tact;
+}
+
+uint32_t MoveTacticalMask(const ShogiBoard& board, const MoveBucketContext& ctx,
+                          const MoveTacticalContext& tact, Move m,
+                          bool gives_check, bool see_good) {
+  uint32_t mask = 0;
+  const Square to = m.to();
+  const bool is_drop = m.is_drop();
+  const bool is_capture = !is_drop && ctx.occ.Test(to);
+  const bool is_promo = !is_drop && m.is_promotion();
+  PieceType pt_after = lczero::kKing;
+  Bitboard occ_after = ctx.occ;
+  if (is_drop) {
+    pt_after = m.drop_piece();
+  } else {
+    const Square from = m.from();
+    pt_after = board.piece_on(from).GetType();
+    if (is_promo) pt_after = pt_after.Promote();
+    occ_after.Clear(from);
+  }
+  const Bitboard att = board.PieceAttacks(pt_after, ctx.stm, to, occ_after);
+
+  if (is_drop) mask |= (1u << 0);
+  if (is_capture) mask |= (1u << 1);
+  if (is_promo) mask |= (1u << 2);
+  if (gives_check) mask |= (1u << 3);
+  if (see_good) {
+    mask |= (1u << 4);
+    if (board.SeeGe(m, 100)) mask |= (1u << 5);
+  }
+  if (ctx.enemy_king_ring.Test(to)) mask |= (1u << 6);
+  if (ctx.enemy_king_outer.Test(to)) mask |= (1u << 7);
+  if (ctx.own_king_ring.Test(to)) mask |= (1u << 8);
+  if (tact.enemy_attacks.Test(to)) mask |= (1u << 9);
+  if (tact.own_attacks.Test(to)) mask |= (1u << 10);
+  if (!is_drop && tact.enemy_attacks.Test(m.from())) mask |= (1u << 11);
+  if ((att & ctx.enemy_king_ring).Any()) mask |= (1u << 12);
+  if ((att & ctx.enemy_king_outer).Any()) mask |= (1u << 13);
+  if ((att & tact.enemy_majors).Any()) mask |= (1u << 14);
+  if ((att & tact.enemy_golds_silvers).Any()) mask |= (1u << 15);
+  if ((att & tact.enemy_undefended).Any()) mask |= (1u << 16);
+  if ((att & tact.enemy_fork_targets).PopCount() >= 2) mask |= (1u << 17);
+  if (ctx.slider_check_empty[pt_after.idx].Test(to)) mask |= (1u << 18);
+  if (tact.own_king_danger_rays.Test(to)) mask |= (1u << 19);
+  if (is_drop && (pt_after == lczero::kBishop || pt_after == lczero::kRook)) {
+    mask |= (1u << 20);
+  }
+  if (is_drop && (pt_after == lczero::kGold || pt_after == lczero::kSilver)) {
+    mask |= (1u << 21);
+  }
+  if (is_capture && tact.enemy_majors.Test(to)) mask |= (1u << 22);
+  if (is_capture && tact.enemy_golds_silvers.Test(to)) mask |= (1u << 23);
+  return mask;
+}
+
+uint32_t MoveTacticalMask(const ShogiBoard& board, const MoveBucketContext& ctx,
+                          const MoveTacticalContext& tact, Move m) {
+  return MoveTacticalMask(board, ctx, tact, m, MoveGivesCheck(board, ctx, m),
+                          MoveSeeGood(board, m));
+}
+
+uint32_t MoveTacticalMask(const ShogiBoard& board, Move m) {
+  const MoveBucketContext ctx = MakeMoveBucketContext(board);
+  const MoveTacticalContext tact = MakeMoveTacticalContext(board, ctx);
+  return MoveTacticalMask(board, ctx, tact, m);
+}
+
 }  // namespace jhbr5::nnue

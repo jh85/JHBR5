@@ -481,6 +481,65 @@ inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* /*packed*/,
 
 #endif
 
+// Exact int8 x int8 dot products (n % 16 == 0) for MB4 PolicyNet readout and
+// single-vector INT8 matvec.
+#if defined(__ARM_FEATURE_DOTPROD)
+
+inline int32_t DotI8I8x1(const int8_t* a, const int8_t* b, int n) {
+  int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0);
+  int i = 0;
+  for (; i + 32 <= n; i += 32) {
+    s0 = vdotq_s32(s0, vld1q_s8(a + i), vld1q_s8(b + i));
+    s1 = vdotq_s32(s1, vld1q_s8(a + i + 16), vld1q_s8(b + i + 16));
+  }
+  for (; i < n; i += 16) {
+    s0 = vdotq_s32(s0, vld1q_s8(a + i), vld1q_s8(b + i));
+  }
+  return vaddvq_s32(vaddq_s32(s0, s1));
+}
+
+inline void DotI8I8x4(const int8_t* a, const int8_t* b0, const int8_t* b1,
+                      const int8_t* b2, const int8_t* b3, int n,
+                      int32_t out[4]) {
+  int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0);
+  int32x4_t s2 = vdupq_n_s32(0), s3 = vdupq_n_s32(0);
+  for (int i = 0; i < n; i += 16) {
+    const int8x16_t av = vld1q_s8(a + i);
+    s0 = vdotq_s32(s0, av, vld1q_s8(b0 + i));
+    s1 = vdotq_s32(s1, av, vld1q_s8(b1 + i));
+    s2 = vdotq_s32(s2, av, vld1q_s8(b2 + i));
+    s3 = vdotq_s32(s3, av, vld1q_s8(b3 + i));
+  }
+  out[0] = vaddvq_s32(s0);
+  out[1] = vaddvq_s32(s1);
+  out[2] = vaddvq_s32(s2);
+  out[3] = vaddvq_s32(s3);
+}
+
+#else
+
+inline int32_t DotI8I8x1(const int8_t* a, const int8_t* b, int n) {
+  int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0);
+  for (int i = 0; i < n; i += 16) {
+    const int8x16_t av = vld1q_s8(a + i);
+    const int8x16_t bv = vld1q_s8(b + i);
+    s0 = vpadalq_s16(s0, vmull_s8(vget_low_s8(av), vget_low_s8(bv)));
+    s1 = vpadalq_s16(s1, vmull_high_s8(av, bv));
+  }
+  return vaddvq_s32(vaddq_s32(s0, s1));
+}
+
+inline void DotI8I8x4(const int8_t* a, const int8_t* b0, const int8_t* b1,
+                      const int8_t* b2, const int8_t* b3, int n,
+                      int32_t out[4]) {
+  out[0] = DotI8I8x1(a, b0, n);
+  out[1] = DotI8I8x1(a, b1, n);
+  out[2] = DotI8I8x1(a, b2, n);
+  out[3] = DotI8I8x1(a, b3, n);
+}
+
+#endif
+
 // Batched INT8 GEMM fallback for ARM64 without SME (neon-i8mm / dotprod / neon).
 inline size_t GemmPackedBytes(int N, int K) {
   return static_cast<size_t>(N) * static_cast<size_t>(K);

@@ -38,6 +38,9 @@ inline int32_t DotPolicyHiddenx1(const int16_t*, const int8_t*, const int8_t*,
 inline void DotPolicyHiddenx4(const int16_t*, const int8_t*, const int8_t*,
                               const int8_t*, const int8_t*, const int8_t*, int,
                               int32_t[4]) {}
+inline int32_t DotI8I8x1(const int8_t*, const int8_t*, int) { return 0; }
+inline void DotI8I8x4(const int8_t*, const int8_t*, const int8_t*,
+                      const int8_t*, const int8_t*, int, int32_t[4]) {}
 inline size_t GemmPackedBytes(int N, int K) {
   return static_cast<size_t>(N) * static_cast<size_t>(K);
 }

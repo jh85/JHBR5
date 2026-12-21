@@ -25,23 +25,41 @@ DEFAULT_CALIB = [
 
 def load_checkpoint(path):
     ck = torch.load(path, map_location="cpu")
+    sd = ck["state_dict"]
     if ck["net"] == "value":
-        b_rows = ck["state_dict"]["b.emb.weight"].shape[0]
-        l2 = ck.get("l2", ck["state_dict"]["l2_shared.weight"].shape[0])
-        l3 = ck.get("l3", ck["state_dict"]["l3_shared.weight"].shape[0])
-        use_mlh = ck.get("use_mlh", "mlh_shared.weight" in ck["state_dict"])
-        use_l2_skip = ck.get("use_l2_skip", "l2_skip_shared.weight" in ck["state_dict"])
+        b_rows = sd["b.emb.weight"].shape[0]
+        int8_trunk = ck.get("int8_trunk", "l3_shared.weight" not in sd)
+        l2 = ck.get("l2", sd["l2_shared.weight"].shape[0])
+        if int8_trunk:
+            num_res = ck.get("num_res_blocks", sum(1 for k in sd if k.startswith("res_blocks.") and k.endswith(".w1_shared.weight")))
+            l3 = num_res
+        else:
+            num_res = 0
+            l3 = ck.get("l3", sd["l3_shared.weight"].shape[0])
+        use_mlh = ck.get("use_mlh", "mlh_shared.weight" in sd)
+        use_l2_skip = ck.get("use_l2_skip", "l2_skip_shared.weight" in sd)
         model = ValueNet(ck["l1"], factorise=ck.get("factorise", True),
                          use_mlh=use_mlh, group_b_inputs=b_rows, l2=l2, l3=l3,
-                         use_l2_skip=use_l2_skip)
+                         use_l2_skip=use_l2_skip, int8_trunk=int8_trunk,
+                         num_res_blocks=num_res, qat=ck.get("qat", True))
     else:
-        model = PolicyNet(ck["l1"], see=ck.get("see", True), factorise=ck.get("factorise", True))
-    model.load_state_dict(ck["state_dict"])
+        h1 = ck.get("policy_h1", sd["h1_lin.weight"].shape[0] if "h1_lin.weight" in sd else 0)
+        h2 = ck.get("policy_h2", sd["h2_lin.weight"].shape[0] if "h2_lin.weight" in sd else 0)
+        use_move_feats = ck.get("use_move_feats", "mv_head.weight" in sd)
+        model = PolicyNet(ck["l1"], see=ck.get("see", True), factorise=ck.get("factorise", True),
+                          h1=h1, h2=h2, use_move_feats=use_move_feats, qat=ck.get("qat", True))
+    model.load_state_dict(sd)
     model.eval()
     return ck, model
 
 
 def export_value(model, out_path, calib_sfens, max_qb=1024):
+    if getattr(model, "int8_trunk", False):
+        qb = jhbr5.DENSE_QW
+        t = quantize_value(model, qb)
+        jhbr5.write_net(out_path, jhbr5.NET_KIND_VALUE, [model.l1, model.l1, model.l1, model.num_stacks],
+                        model.l2, model.num_res_blocks, jhbr5.QA, qb, jhbr5.Q_PST, False, t)
+        return qb
     feats = [jhbr5.value_features(s) for s in calib_sfens]
     qb = calibrate_qb(model, feats, max_qb=max_qb)
     t = quantize_value(model, qb)
@@ -54,8 +72,12 @@ def export_value(model, out_path, calib_sfens, max_qb=1024):
 
 def export_policy(model, out_path):
     t = quantize_policy(model)
-    jhbr5.write_net(out_path, jhbr5.NET_KIND_POLICY, [model.l1, 0, 0, 0], 0, 0,
-                    jhbr5.QA, jhbr5.POLICY_QB, jhbr5.Q_PST, model.see, t)
+    if getattr(model, "deep_trunk", False):
+        jhbr5.write_net(out_path, jhbr5.NET_KIND_POLICY, [model.l1, 0, 0, 0], model.h1, model.h2,
+                        jhbr5.QA, jhbr5.DENSE_QW, jhbr5.Q_PST, model.see, t)
+    else:
+        jhbr5.write_net(out_path, jhbr5.NET_KIND_POLICY, [model.l1, 0, 0, 0], 0, 0,
+                        jhbr5.QA, jhbr5.POLICY_QB, jhbr5.Q_PST, model.see, t)
 
 
 def main():

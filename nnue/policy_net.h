@@ -20,18 +20,40 @@ class PolicyNet {
   bool Load(const std::string& path, std::string* err);
 
   int l1() const { return l1_; }
+  int h1() const { return h1_; }
+  int h2() const { return h2_; }
+  bool is_deep_trunk() const { return deep_trunk_; }
+  bool has_move_feats() const { return has_move_feats_; }
   bool see_doubling() const { return see_; }
   int num_rows() const { return see_ ? kNumBucketsSee : kNumBuckets; }
 
-  const int8_t* l1_w = nullptr;   // [kPolicyInputs][l1]
-  const int16_t* l1_b = nullptr;  // [l1]
-  const int8_t* out_w = nullptr;  // [num_rows][l1 / 2]
-  const int16_t* out_b = nullptr; // [num_rows]
+  const int8_t* l1_w = nullptr;      // [kPolicyInputs][l1]
+  const int16_t* l1_b = nullptr;     // [l1]
+  // Legacy 1-layer readout:
+  const int8_t* out_w = nullptr;     // [num_rows][l1 / 2] (legacy) or [num_rows][h2] (MB4)
+  const int16_t* out_b = nullptr;    // [num_rows] (legacy)
+  // MB4 2-layer INT8 trunk + optional tactical move-feature head:
+  const int8_t* h1_w = nullptr;      // [h1][l1 / 2]
+  const int32_t* h1_b = nullptr;     // [h1]
+  const int8_t* h2_w = nullptr;      // [h2][h1]
+  const int32_t* h2_b = nullptr;     // [h2]
+  const int32_t* out_b_i32 = nullptr;// [num_rows] (MB4, scale kQA * kDenseQW)
+  const int8_t* mv_w = nullptr;      // optional [kPolicyMoveFeats][h2]
+  const int32_t* mv_b = nullptr;     // optional [kPolicyMoveFeats]
+
+  const int8_t* h1_w_packed() const { return h1_w_packed_.data(); }
+  const int8_t* h2_w_packed() const { return h2_w_packed_.data(); }
 
  private:
   NetFile file_;
   int l1_ = 0;
+  int h1_ = 0;
+  int h2_ = 0;
+  bool deep_trunk_ = false;
+  bool has_move_feats_ = false;
   bool see_ = false;
+  AlignedBuffer<int8_t> h1_w_packed_;
+  AlignedBuffer<int8_t> h2_w_packed_;
 };
 
 class PolicyScratch {
@@ -54,9 +76,16 @@ class PolicyScratch {
   int l1_;
   AlignedBuffer<int16_t> acc_;        // [l1]
   AlignedBuffer<int16_t> hl_;         // [l1 / 2]
-  AlignedBuffer<int8_t> hl_packed_;   // [l1] (lo/hi 7-bit int8 pairs for SDOT/SMMLA)
+  AlignedBuffer<int8_t> hl_packed_;   // [l1] (lo/hi 7-bit int8 pairs for legacy SDOT/SMMLA)
+  // MB4 2-layer INT8 trunk buffers (allocated only when net_->is_deep_trunk()):
+  AlignedBuffer<int8_t> act_i8_;      // [l1 / 2]
+  AlignedBuffer<int8_t> h1_i8_;       // [h1]
+  AlignedBuffer<int8_t> h2_i8_;       // [h2]
+  AlignedBuffer<int32_t> acc_i32_;    // [max(h1, h2)]
+  float feat_scores_[kPolicyMoveFeats]{};
   FeatureList<kMaxActivePolicy> feats_;
   MoveBucketContext mb_ctx_{};
+  MoveTacticalContext tact_ctx_{};
   uint64_t expansions_ = 0, rows_ = 0;
 };
 

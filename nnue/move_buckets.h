@@ -53,6 +53,28 @@ bool MoveSeeGood(const ShogiBoard& board, Move m);
 int MoveBucketSee(const ShogiBoard& board, const MoveBucketContext& ctx, Move m);
 int MoveBucketSee(const ShogiBoard& board, Move m);
 
+// Precomputed per-position bitboards for MB4 per-move tactical features
+// (kPolicyMoveFeats = 24 bits). Only computed by MB4 PolicyNets and training
+// data preparation; legacy 1-layer PolicyNets pay zero overhead.
+struct MoveTacticalContext {
+  lczero::Bitboard own_attacks = lczero::Bitboard::Zero();
+  lczero::Bitboard enemy_attacks = lczero::Bitboard::Zero();
+  lczero::Bitboard enemy_majors = lczero::Bitboard::Zero();
+  lczero::Bitboard enemy_golds_silvers = lczero::Bitboard::Zero();
+  lczero::Bitboard enemy_undefended = lczero::Bitboard::Zero();
+  lczero::Bitboard enemy_fork_targets = lczero::Bitboard::Zero();
+  lczero::Bitboard own_king_danger_rays = lczero::Bitboard::Zero();
+};
+
+MoveTacticalContext MakeMoveTacticalContext(const ShogiBoard& board,
+                                            const MoveBucketContext& ctx);
+uint32_t MoveTacticalMask(const ShogiBoard& board, const MoveBucketContext& ctx,
+                          const MoveTacticalContext& tact, Move m,
+                          bool gives_check, bool see_good);
+uint32_t MoveTacticalMask(const ShogiBoard& board, const MoveBucketContext& ctx,
+                          const MoveTacticalContext& tact, Move m);
+uint32_t MoveTacticalMask(const ShogiBoard& board, Move m);
+
 // Raw offset tables for hashing (see features.cc Init()).
 const void* BucketOffsetsForHash();
 size_t BucketOffsetsBytes();

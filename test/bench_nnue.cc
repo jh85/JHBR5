@@ -46,13 +46,22 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string vpath, ppath;
-  int l1 = 1024, l1p = 4096, walk = 8;
+  int l1 = 1024, l1p = 4096, walk = 8, batch = 1;
+  int l2 = 256, res = 2, h1 = 512, h2 = 256;
+  bool fs6 = false, mb4 = false;
   double secs = 3.0;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--value") && i + 1 < argc) vpath = argv[++i];
     else if (!std::strcmp(argv[i], "--policy") && i + 1 < argc) ppath = argv[++i];
     else if (!std::strcmp(argv[i], "--l1") && i + 1 < argc) l1 = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--l1p") && i + 1 < argc) l1p = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--l2") && i + 1 < argc) l2 = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--res") && i + 1 < argc) res = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--h1") && i + 1 < argc) h1 = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--h2") && i + 1 < argc) h2 = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--fs6")) fs6 = true;
+    else if (!std::strcmp(argv[i], "--mb4")) mb4 = true;
+    else if (!std::strcmp(argv[i], "--batch") && i + 1 < argc) batch = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--walk") && i + 1 < argc) walk = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--secs") && i + 1 < argc) secs = std::atof(argv[++i]);
   }
@@ -62,9 +71,15 @@ int main(int argc, char** argv) {
   if (vpath.empty()) {
     vpath = "/tmp/jhbr5_bench_value.nn";
     ppath = "/tmp/jhbr5_bench_policy.nn";
-    std::printf("generating random nets l1=%d l1p=%d ...\n", l1, l1p);
-    if (!nnue::WriteRandomValueNet(vpath, l1, 1, &err) ||
-        !nnue::WriteRandomPolicyNet(ppath, l1p, true, 1, &err)) {
+    std::printf("generating random nets l1=%d l1p=%d fs6=%d mb4=%d ...\n",
+                l1, l1p, fs6 ? 1 : 0, mb4 ? 1 : 0);
+    const bool vok = fs6
+        ? nnue::WriteRandomValueNetFS6(vpath, l1, l2, res, 1, &err, true, true)
+        : nnue::WriteRandomValueNet(vpath, l1, 1, &err);
+    const bool pok = mb4
+        ? nnue::WriteRandomPolicyNetMB4(ppath, l1p, h1, h2, true, true, 1, &err)
+        : nnue::WriteRandomPolicyNet(ppath, l1p, true, 1, &err);
+    if (!vok || !pok) {
       std::fprintf(stderr, "%s\n", err.c_str());
       return 1;
     }
@@ -74,8 +89,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "%s\n", err.c_str());
     return 1;
   }
-  std::printf("backend=%s value l1=%d policy l1=%d rows=%d\n", simd::BackendName(),
-              nets.value.l1(), nets.policy.l1(), nets.policy.num_rows());
+  std::printf("backend=%s value l1=%d int8=%d l2=%d res=%d policy l1=%d deep=%d h1=%d h2=%d rows=%d batch=%d\n",
+              simd::BackendName(), nets.value.l1(), nets.value.is_int8_trunk() ? 1 : 0,
+              nets.value.l2(), nets.value.num_res_blocks(), nets.policy.l1(),
+              nets.policy.is_deep_trunk() ? 1 : 0, nets.policy.h1(), nets.policy.h2(),
+              nets.policy.num_rows(), batch);
 
   std::vector<ShogiBoard> boards;
   {
@@ -93,26 +111,39 @@ int main(int argc, char** argv) {
   Rng rng{1};
   std::vector<float> logits(lczero::kMaxLegalMoves);
 
-  // Value: random walks.
+  // Value: random walks (single or batched).
   {
     uint64_t evals = 0;
     double dummy = 0;
+    std::vector<ShogiBoard> bbuf;
+    std::vector<nnue::Wdl> wbuf(static_cast<size_t>(std::max(batch, 1)));
+    bbuf.reserve(static_cast<size_t>(std::max(batch, 1)));
     const auto t0 = Clock::now();
     while (Secs(t0, Clock::now()) < secs) {
       ShogiBoard b = boards[rng.Next() % boards.size()];
       for (int ply = 0; ply <= walk; ++ply) {
-        dummy += ev.Evaluate(b).win;
-        ++evals;
+        if (batch <= 1) {
+          dummy += ev.Evaluate(b).win;
+          ++evals;
+        } else {
+          bbuf.push_back(b);
+          if (static_cast<int>(bbuf.size()) == batch) {
+            ev.EvaluateBatch(bbuf.data(), batch, wbuf.data());
+            for (int k = 0; k < batch; ++k) dummy += wbuf[k].win;
+            evals += static_cast<uint64_t>(batch);
+            bbuf.clear();
+          }
+        }
         MoveList moves = b.GenerateLegalMoves();
         if (moves.empty()) break;
         b.DoMove(moves[static_cast<int>(rng.Next() % moves.size())]);
       }
     }
     const double dt = Secs(t0, Clock::now());
-    std::printf("value: %.0f evals/s  (%.2f us/eval, %.1f A-rows + %.1f B-rows per eval, walk=%d) [%g]\n",
+    std::printf("value: %.0f evals/s  (%.2f us/eval, %.1f A-rows + %.1f B-rows per eval, walk=%d, batch=%d) [%g]\n",
                 evals / dt, 1e6 * dt / evals,
                 static_cast<double>(ev.value().rows_a()) / evals,
-                static_cast<double>(ev.value().rows_b()) / evals, walk, dummy);
+                static_cast<double>(ev.value().rows_b()) / evals, walk, batch, dummy);
   }
   // Policy: expansions (movegen + hidden + one logit per legal move).
   {

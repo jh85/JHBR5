@@ -49,19 +49,32 @@ env = dict(os.environ, PYTHONPATH=args.build + os.pathsep + os.environ.get("PYTH
 out = os.path.join(args.tmp, "jhbr5_smoke_run")
 common = ["--shards", shard, "--batch-size", "64", "--steps", "6", "--workers", "0", "--device", "cpu",
           "--out", out, "--log-every", "3", "--save-every", "1000", "--shuffle-buffer", "256"]
-for net, l1, nn in [("value", "256", "smoke_value.nn"), ("policy", "512", "smoke_policy.nn")]:
+runs = [
+    ("value", "256", "smoke_value.nn", []),
+    ("policy", "512", "smoke_policy.nn", []),
+    ("value", "256", "smoke_value_fs6.nn", ["--int8-trunk", "--l2", "64", "--res-blocks", "2", "--use-l2-skip", "--use-mlh"]),
+    ("policy", "512", "smoke_policy_mb4.nn", ["--policy-h1", "128", "--policy-h2", "64", "--use-move-feats"]),
+]
+for net, l1, nn, extra in runs:
     r = subprocess.run([sys.executable, os.path.join(train_dir, "train.py"), "--net", net, "--l1", l1,
-                        "--export", os.path.join(args.tmp, nn)] + common, env=env, capture_output=True, text=True)
+                        "--export", os.path.join(args.tmp, nn)] + extra + common,
+                       env=env, capture_output=True, text=True)
     print(r.stdout[-800:])
     if r.returncode != 0:
         print(r.stderr[-2000:])
-        print("FAIL train", net)
+        print("FAIL train", net, extra)
         sys.exit(1)
-r = subprocess.run([args.eval, os.path.join(args.tmp, "smoke_value.nn"), os.path.join(args.tmp, "smoke_policy.nn"),
-                    args.sfens], capture_output=True, text=True)
-ok = r.returncode == 0 and r.stdout.count("\nE\n") >= 50
-print("test_train_smoke:", "ok" if ok else f"FAILED ({r.stderr[-500:]})")
-for f in [shard, os.path.join(args.tmp, "smoke_value.nn"), os.path.join(args.tmp, "smoke_policy.nn")]:
+ok = True
+for vn, pn in [("smoke_value.nn", "smoke_policy.nn"),
+               ("smoke_value_fs6.nn", "smoke_policy_mb4.nn")]:
+    r = subprocess.run([args.eval, os.path.join(args.tmp, vn), os.path.join(args.tmp, pn),
+                        args.sfens], capture_output=True, text=True)
+    ok = ok and (r.returncode == 0 and r.stdout.count("\nE\n") >= 50)
+    if not ok:
+        print("FAIL eval", vn, pn, r.stderr[-500:])
+print("test_train_smoke:", "ok" if ok else "FAILED")
+for f in [shard, os.path.join(args.tmp, "smoke_value.nn"), os.path.join(args.tmp, "smoke_policy.nn"),
+          os.path.join(args.tmp, "smoke_value_fs6.nn"), os.path.join(args.tmp, "smoke_policy_mb4.nn")]:
     if os.path.exists(f):
         os.remove(f)
 sys.exit(0 if ok else 1)

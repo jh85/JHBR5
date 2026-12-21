@@ -147,6 +147,19 @@ inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* packed,
   JHBR5_SIMD_NS::DotPolicyHiddenx4(a, packed, b0, b1, b2, b3, n, out);
 }
 
+// Exact int8 x int8 dot products (n % 16 == 0).
+inline int32_t DotI8I8x1(const int8_t* a, const int8_t* b, int n) {
+  if (force_scalar) return scalar::DotI8I8x1(a, b, n);
+  return JHBR5_SIMD_NS::DotI8I8x1(a, b, n);
+}
+
+inline void DotI8I8x4(const int8_t* a, const int8_t* b0, const int8_t* b1,
+                      const int8_t* b2, const int8_t* b3, int n,
+                      int32_t out[4]) {
+  if (force_scalar) return scalar::DotI8I8x4(a, b0, b1, b2, b3, n, out);
+  JHBR5_SIMD_NS::DotI8I8x4(a, b0, b1, b2, b3, n, out);
+}
+
 // Portable batched INT8 GEMM: C[B][N] = A[B][K] * W[N][K]^T (int32).
 // Constraints: B >= 1, N % 16 == 0, K % 16 == 0.
 // Dense activations should be quantized to [0, 127] so ARM int8xint8 and x86
@@ -156,13 +169,28 @@ inline size_t GemmPackedBytes(int N, int K) {
 }
 
 inline void PackGemmWeights(const int8_t* W, int N, int K, int8_t* packed) {
-  if (force_scalar) return scalar::PackGemmWeights(W, N, K, packed);
   JHBR5_GEMM_NS::PackGemmWeights(W, N, K, packed);
 }
 
 inline void GemmI8I8(const int8_t* A, const int8_t* W_raw,
                      const int8_t* W_packed, int32_t* C, int B, int N, int K) {
   if (force_scalar) return scalar::GemmI8I8(A, W_raw, C, B, N, K);
+#if defined(JHBR5_SIMD_NEON)
+  // Single-vector matvec (e.g. PolicyNet trunk or 1-leaf tail): private
+  // per-core NEON SDOT beats cluster-shared 16-row SME SMOPA and avoids
+  // packing overhead on neon-i8mm.
+  if (B == 1) {
+    for (int n = 0; n < N; n += 4) {
+      neon::DotI8I8x4(A,
+                      W_raw + static_cast<size_t>(n + 0) * K,
+                      W_raw + static_cast<size_t>(n + 1) * K,
+                      W_raw + static_cast<size_t>(n + 2) * K,
+                      W_raw + static_cast<size_t>(n + 3) * K,
+                      K, C + n);
+    }
+    return;
+  }
+#endif
   JHBR5_GEMM_NS::GemmI8I8(A, W_packed, C, B, N, K);
 }
 

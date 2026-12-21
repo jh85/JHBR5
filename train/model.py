@@ -26,6 +26,8 @@ import jhbr5
 from triton_policy import sparse_policy_readout
 
 QA_CLIP = 127.0 / 128.0        # i8 weights at scale 128
+DENSE_W_CLIP = 127.0 / jhbr5.DENSE_QW  # i8 dense weights at scale 64 ([-1.984375, +1.984375])
+DENSE_ACT_MAX = 127.0 / jhbr5.QA       # non-negative i8 dense activations in [0, 127/128]
 BIAS_CLIP = 64.0               # i16 biases at scale 128 (headroom)
 L2_CLIP = 32767.0 / 1024.0     # i16 weights at the largest calibrated QB
 PST_CLIP = 8.0                 # clamped PST skip weight (Q_PST=256)
@@ -39,6 +41,85 @@ def screlu(x):
 def pairwise(x):
     h = x.shape[1] // 2
     return torch.clamp(x[:, :h], 0.0, 1.0) * torch.clamp(x[:, h:], 0.0, 1.0)
+
+
+def fq_act(x):
+    """Straight-through fake-quantization to [0, 127] / 128 (portable ARM/x86 INT8)."""
+    xc = torch.clamp(x, 0.0, DENSE_ACT_MAX)
+    q = torch.floor(xc * jhbr5.QA + 0.5).clamp(0.0, 127.0) / jhbr5.QA
+    return xc + (q - xc).detach()
+
+
+def fq_weight(w):
+    """Straight-through fake-quantization to [-127, 127] / DENSE_QW."""
+    wc = torch.clamp(w, -DENSE_W_CLIP, DENSE_W_CLIP)
+    q = torch.round(wc * jhbr5.DENSE_QW).clamp(-127.0, 127.0) / jhbr5.DENSE_QW
+    return wc + (q - wc).detach()
+
+
+def fq_screlu(x, qat=True):
+    s = screlu(x)
+    return fq_act(s) if qat else s
+
+
+def fq_res_crelu(x, delta, qat=True):
+    y = x + delta
+    return fq_act(y) if qat else torch.clamp(y, 0.0, DENSE_ACT_MAX)
+
+
+class PhaseResBlock(nn.Module):
+    """Phase-conditioned 2-layer INT8 residual block:
+       mid = SCReLU(W1[s] @ x + b1[s])
+       out = CReLU(x + W2[s] @ mid + b2[s])
+    Trained as shared + per-stack delta, folded into [S, L2, L2] at export.
+    """
+
+    def __init__(self, width, num_stacks):
+        super().__init__()
+        self.width = width
+        self.num_stacks = num_stacks
+        self.w1_shared = nn.Linear(width, width)
+        self.w1_delta_w = nn.Parameter(torch.zeros(num_stacks, width, width))
+        self.w1_delta_b = nn.Parameter(torch.zeros(num_stacks, width))
+        self.w2_shared = nn.Linear(width, width)
+        self.w2_delta_w = nn.Parameter(torch.zeros(num_stacks, width, width))
+        self.w2_delta_b = nn.Parameter(torch.zeros(num_stacks, width))
+        # Near-identity init so deeper residual trunks train cleanly from step 0.
+        nn.init.normal_(self.w2_shared.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.w2_shared.bias)
+
+    def forward(self, x, v_bucket, ar, qat=True):
+        B = x.shape[0]
+        S = self.num_stacks
+        D = self.width
+        w1 = (self.w1_shared.weight.unsqueeze(0) + self.w1_delta_w).reshape(S * D, D)
+        b1 = (self.w1_shared.bias.unsqueeze(0) + self.w1_delta_b).reshape(S * D)
+        if qat:
+            w1 = fq_weight(w1)
+        mid = F.linear(x, w1, b1).view(B, S, D)[ar, v_bucket]
+        mid = fq_screlu(mid, qat=qat)
+
+        w2 = (self.w2_shared.weight.unsqueeze(0) + self.w2_delta_w).reshape(S * D, D)
+        b2 = (self.w2_shared.bias.unsqueeze(0) + self.w2_delta_b).reshape(S * D)
+        if qat:
+            w2 = fq_weight(w2)
+        delta = F.linear(mid, w2, b2).view(B, S, D)[ar, v_bucket]
+        return fq_res_crelu(x, delta, qat=qat)
+
+    @torch.no_grad()
+    def clip_weights(self):
+        self.w1_shared.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+        self.w1_delta_w.clamp_(-DENSE_W_CLIP / 2, DENSE_W_CLIP / 2)
+        self.w2_shared.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+        self.w2_delta_w.clamp_(-DENSE_W_CLIP / 2, DENSE_W_CLIP / 2)
+
+    @torch.no_grad()
+    def folded(self):
+        w1 = (self.w1_shared.weight.detach().unsqueeze(0) + self.w1_delta_w.detach()).clamp(-DENSE_W_CLIP, DENSE_W_CLIP)
+        b1 = self.w1_shared.bias.detach().unsqueeze(0) + self.w1_delta_b.detach()
+        w2 = (self.w2_shared.weight.detach().unsqueeze(0) + self.w2_delta_w.detach()).clamp(-DENSE_W_CLIP, DENSE_W_CLIP)
+        b2 = self.w2_shared.bias.detach().unsqueeze(0) + self.w2_delta_b.detach()
+        return w1, b1, w2, b2
 
 
 class SparseGroup(nn.Module):
@@ -57,11 +138,15 @@ class SparseGroup(nn.Module):
 
 class ValueNet(nn.Module):
     def __init__(self, l1=1024, factorise=True, sparse=False, use_mlh=False,
-                 group_b_inputs=None, l2=None, l3=None, use_l2_skip=False):
+                 group_b_inputs=None, l2=None, l3=None, use_l2_skip=False,
+                 int8_trunk=False, num_res_blocks=2, qat=True):
         super().__init__()
         self.l1 = l1
-        self.l2 = l2 or jhbr5.VALUE_L2
-        self.l3 = l3 or jhbr5.VALUE_L3
+        self.int8_trunk = int8_trunk
+        self.qat = qat
+        self.num_res_blocks = num_res_blocks if int8_trunk else 0
+        self.l2 = l2 or (256 if int8_trunk else jhbr5.VALUE_L2)
+        self.l3 = num_res_blocks if int8_trunk else (l3 or jhbr5.VALUE_L3)
         self.factorise = factorise
         self.use_mlh = use_mlh
         self.use_l2_skip = use_l2_skip
@@ -88,12 +173,23 @@ class ValueNet(nn.Module):
         self.l2_delta_w = nn.Parameter(torch.zeros(S, self.l2, half3))
         self.l2_delta_b = nn.Parameter(torch.zeros(S, self.l2))
 
-        self.l3_shared = nn.Linear(self.l2, self.l3)
-        self.l3_delta_w = nn.Parameter(torch.zeros(S, self.l3, self.l2))
-        self.l3_delta_b = nn.Parameter(torch.zeros(S, self.l3))
+        if int8_trunk:
+            self.res_blocks = nn.ModuleList(
+                [PhaseResBlock(self.l2, S) for _ in range(self.num_res_blocks)]
+            )
+            self.l3_shared = None
+            self.l3_delta_w = None
+            self.l3_delta_b = None
+            head_in = self.l2
+        else:
+            self.res_blocks = None
+            self.l3_shared = nn.Linear(self.l2, self.l3)
+            self.l3_delta_w = nn.Parameter(torch.zeros(S, self.l3, self.l2))
+            self.l3_delta_b = nn.Parameter(torch.zeros(S, self.l3))
+            head_in = self.l3
 
-        self.l4_shared = nn.Linear(self.l3, 3)
-        self.l4_delta_w = nn.Parameter(torch.zeros(S, 3, self.l3))
+        self.l4_shared = nn.Linear(head_in, 3)
+        self.l4_delta_w = nn.Parameter(torch.zeros(S, 3, head_in))
         self.l4_delta_b = nn.Parameter(torch.zeros(S, 3))
 
         if use_l2_skip:
@@ -105,8 +201,8 @@ class ValueNet(nn.Module):
             self.l2_skip_delta_w = None
 
         if use_mlh:
-            self.mlh_shared = nn.Linear(self.l3, 1)
-            self.mlh_delta_w = nn.Parameter(torch.zeros(S, 1, self.l3))
+            self.mlh_shared = nn.Linear(head_in, 1)
+            self.mlh_delta_w = nn.Parameter(torch.zeros(S, 1, head_in))
             self.mlh_delta_b = nn.Parameter(torch.zeros(S, 1))
             # Initialize bias near 0.60 (~60 plies remaining) for fast convergence.
             nn.init.constant_(self.mlh_shared.bias, 0.60)
@@ -135,17 +231,32 @@ class ValueNet(nn.Module):
         v_bucket = batch["v_bucket"]
         ar = torch.arange(B, device=h.device)
 
-        w2 = (self.l2_shared.weight.unsqueeze(0) + self.l2_delta_w).reshape(S * self.l2, h.shape[1])
-        b2 = (self.l2_shared.bias.unsqueeze(0) + self.l2_delta_b).reshape(S * self.l2)
-        x = F.linear(h, w2, b2).view(B, S, self.l2)[ar, v_bucket]
-        sx = screlu(x)
+        if self.int8_trunk:
+            if self.qat:
+                h = fq_act(h)
+            w2 = (self.l2_shared.weight.unsqueeze(0) + self.l2_delta_w).reshape(S * self.l2, h.shape[1])
+            b2 = (self.l2_shared.bias.unsqueeze(0) + self.l2_delta_b).reshape(S * self.l2)
+            if self.qat:
+                w2 = fq_weight(w2)
+            x = F.linear(h, w2, b2).view(B, S, self.l2)[ar, v_bucket]
+            sx = fq_screlu(x, qat=self.qat)
+            sy = sx
+            for blk in self.res_blocks:
+                sy = blk(sy, v_bucket, ar, qat=self.qat)
+            head_in = self.l2
+        else:
+            w2 = (self.l2_shared.weight.unsqueeze(0) + self.l2_delta_w).reshape(S * self.l2, h.shape[1])
+            b2 = (self.l2_shared.bias.unsqueeze(0) + self.l2_delta_b).reshape(S * self.l2)
+            x = F.linear(h, w2, b2).view(B, S, self.l2)[ar, v_bucket]
+            sx = screlu(x)
 
-        w3 = (self.l3_shared.weight.unsqueeze(0) + self.l3_delta_w).reshape(S * self.l3, self.l2)
-        b3 = (self.l3_shared.bias.unsqueeze(0) + self.l3_delta_b).reshape(S * self.l3)
-        y = F.linear(sx, w3, b3).view(B, S, self.l3)[ar, v_bucket]
-        sy = screlu(y)
+            w3 = (self.l3_shared.weight.unsqueeze(0) + self.l3_delta_w).reshape(S * self.l3, self.l2)
+            b3 = (self.l3_shared.bias.unsqueeze(0) + self.l3_delta_b).reshape(S * self.l3)
+            y = F.linear(sx, w3, b3).view(B, S, self.l3)[ar, v_bucket]
+            sy = screlu(y)
+            head_in = self.l3
 
-        w4 = (self.l4_shared.weight.unsqueeze(0) + self.l4_delta_w).reshape(S * 3, self.l3)
+        w4 = (self.l4_shared.weight.unsqueeze(0) + self.l4_delta_w).reshape(S * 3, head_in)
         b4 = (self.l4_shared.bias.unsqueeze(0) + self.l4_delta_b).reshape(S * 3)
         z = F.linear(sy, w4, b4).view(B, S, 3)[ar, v_bucket]
         if self.l2_skip_shared is not None:
@@ -155,7 +266,7 @@ class ValueNet(nn.Module):
 
         mlh = None
         if self.mlh_shared is not None:
-            wm = (self.mlh_shared.weight.unsqueeze(0) + self.mlh_delta_w).reshape(S, self.l3)
+            wm = (self.mlh_shared.weight.unsqueeze(0) + self.mlh_delta_w).reshape(S, head_in)
             bm = (self.mlh_shared.bias.unsqueeze(0) + self.mlh_delta_b).reshape(S)
             mlh = F.linear(sy, wm, bm)[ar, v_bucket].float()
         return z.float(), mlh
@@ -174,10 +285,16 @@ class ValueNet(nn.Module):
         self.a.bias.clamp_(-BIAS_CLIP, BIAS_CLIP)
         self.b.bias.clamp_(-BIAS_CLIP, BIAS_CLIP)
         self.pst.weight.clamp_(-PST_CLIP, PST_CLIP)
-        self.l2_shared.weight.clamp_(-L2_CLIP, L2_CLIP)
-        self.l2_shared.bias.clamp_(-L2_CLIP, L2_CLIP)
-        self.l2_delta_w.clamp_(-L2_CLIP / 2, L2_CLIP / 2)
-        self.l2_delta_b.clamp_(-L2_CLIP / 2, L2_CLIP / 2)
+        if self.int8_trunk:
+            self.l2_shared.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+            self.l2_delta_w.clamp_(-DENSE_W_CLIP / 2, DENSE_W_CLIP / 2)
+            for blk in self.res_blocks:
+                blk.clip_weights()
+        else:
+            self.l2_shared.weight.clamp_(-L2_CLIP, L2_CLIP)
+            self.l2_shared.bias.clamp_(-L2_CLIP, L2_CLIP)
+            self.l2_delta_w.clamp_(-L2_CLIP / 2, L2_CLIP / 2)
+            self.l2_delta_b.clamp_(-L2_CLIP / 2, L2_CLIP / 2)
 
     @torch.no_grad()
     def folded_a_weight(self):
@@ -194,15 +311,24 @@ class ValueNet(nn.Module):
 
     @torch.no_grad()
     def folded_l2(self):
-        w = (self.l2_shared.weight.detach().unsqueeze(0) + self.l2_delta_w.detach()).clamp(-L2_CLIP, L2_CLIP)
-        b = (self.l2_shared.bias.detach().unsqueeze(0) + self.l2_delta_b.detach()).clamp(-L2_CLIP, L2_CLIP)
+        clip = DENSE_W_CLIP if self.int8_trunk else L2_CLIP
+        w = (self.l2_shared.weight.detach().unsqueeze(0) + self.l2_delta_w.detach()).clamp(-clip, clip)
+        b = self.l2_shared.bias.detach().unsqueeze(0) + self.l2_delta_b.detach()
+        if not self.int8_trunk:
+            b = b.clamp(-L2_CLIP, L2_CLIP)
         return w, b
 
     @torch.no_grad()
     def folded_l3(self):
+        if self.l3_shared is None:
+            return None, None
         w = self.l3_shared.weight.detach().unsqueeze(0) + self.l3_delta_w.detach()
         b = self.l3_shared.bias.detach().unsqueeze(0) + self.l3_delta_b.detach()
         return w, b
+
+    @torch.no_grad()
+    def folded_res_block(self, r):
+        return self.res_blocks[r].folded()
 
     @torch.no_grad()
     def folded_l4(self):
@@ -226,19 +352,43 @@ class ValueNet(nn.Module):
 
 
 class PolicyNet(nn.Module):
-    def __init__(self, l1=4096, see=True, factorise=True, sparse=False):
+    def __init__(self, l1=4096, see=True, factorise=True, sparse=False,
+                 h1=0, h2=0, use_move_feats=False, qat=True):
         super().__init__()
         self.l1 = l1
         self.see = see
         self.factorise = factorise
+        self.h1 = h1
+        self.h2 = h2
+        self.deep_trunk = (h1 > 0 and h2 > 0)
+        self.use_move_feats = bool(use_move_feats and self.deep_trunk)
+        self.qat = qat
         self.rows = jhbr5.NUM_BUCKETS_SEE if see else jhbr5.NUM_BUCKETS
         self.hidden = SparseGroup(jhbr5.POLICY_INPUTS, l1, 85, sparse)
-        self.out_w = nn.Embedding(self.rows, l1 // 2, sparse=sparse)
+        if self.deep_trunk:
+            self.h1_lin = nn.Linear(l1 // 2, h1)
+            self.h2_lin = nn.Linear(h1, h2)
+            out_dim = h2
+            if self.use_move_feats:
+                self.mv_head = nn.Linear(h2, jhbr5.POLICY_MOVE_FEATS)
+                self.register_buffer(
+                    "_feat_shifts",
+                    torch.arange(jhbr5.POLICY_MOVE_FEATS, dtype=torch.int32),
+                    persistent=False,
+                )
+            else:
+                self.mv_head = None
+        else:
+            self.h1_lin = None
+            self.h2_lin = None
+            self.mv_head = None
+            out_dim = l1 // 2
+        self.out_w = nn.Embedding(self.rows, out_dim, sparse=sparse)
         self.out_b = nn.Embedding(self.rows, 1, sparse=sparse)
         if factorise:
-            self.base_out_w = nn.Embedding(jhbr5.BASE_BUCKETS, l1 // 2, sparse=sparse)
+            self.base_out_w = nn.Embedding(jhbr5.BASE_BUCKETS, out_dim, sparse=sparse)
             self.base_out_b = nn.Embedding(jhbr5.BASE_BUCKETS, 1, sparse=sparse)
-            nn.init.uniform_(self.base_out_w.weight, -1.0 / math.sqrt(l1 // 2), 1.0 / math.sqrt(l1 // 2))
+            nn.init.uniform_(self.base_out_w.weight, -1.0 / math.sqrt(out_dim), 1.0 / math.sqrt(out_dim))
             nn.init.zeros_(self.base_out_b.weight)
             nn.init.zeros_(self.out_w.weight)
             nn.init.zeros_(self.out_b.weight)
@@ -247,7 +397,7 @@ class PolicyNet(nn.Module):
         else:
             self.base_out_w = None
             self.base_out_b = None
-            nn.init.uniform_(self.out_w.weight, -1.0 / math.sqrt(l1 // 2), 1.0 / math.sqrt(l1 // 2))
+            nn.init.uniform_(self.out_w.weight, -1.0 / math.sqrt(out_dim), 1.0 / math.sqrt(out_dim))
             nn.init.zeros_(self.out_b.weight)
 
     readout_chunk = 32768
@@ -262,26 +412,63 @@ class PolicyNet(nn.Module):
     @torch.no_grad()
     def folded_out(self):
         w, b = self.effective_out()
+        if self.deep_trunk:
+            return w.detach().clamp(-DENSE_W_CLIP, DENSE_W_CLIP), b.detach()
         return w.detach().clamp(-QA_CLIP, QA_CLIP), b.detach().clamp(-POLICY_OUT_BIAS_CLIP, POLICY_OUT_BIAS_CLIP)
+
+    def trunk_hidden(self, p_idx, p_off):
+        hl = pairwise(self.hidden(p_idx, p_off))
+        if not self.deep_trunk:
+            return hl
+        if self.qat:
+            hl = fq_act(hl)
+        w1 = fq_weight(self.h1_lin.weight) if self.qat else self.h1_lin.weight
+        h1 = fq_screlu(F.linear(hl, w1, self.h1_lin.bias), qat=self.qat)
+        w2 = fq_weight(self.h2_lin.weight) if self.qat else self.h2_lin.weight
+        h2 = fq_screlu(F.linear(h1, w2, self.h2_lin.bias), qat=self.qat)
+        return h2
 
     def forward(self, batch):
         """Returns flat fp32 logits over all legal moves of the batch and segment ids."""
-        hl = pairwise(self.hidden(batch["p_idx"], batch["p_off"]))
+        hl = self.trunk_hidden(batch["p_idx"], batch["p_off"])
         seg = batch["mv_seg"]
         buckets = batch["mv_bucket"]
         w, b = self.effective_out()
+        if self.deep_trunk and self.qat:
+            w = fq_weight(w)
         # Match autocast dtype cleanly if bf16 AMP is active
         if w.dtype != hl.dtype:
             w = w.to(hl.dtype)
             b = b.to(hl.dtype)
         logits = sparse_policy_readout(hl, w, b, buckets, seg, batch.get("mv_off"),
                                        chunk_size=self.readout_chunk)
+        if self.use_move_feats:
+            wm = fq_weight(self.mv_head.weight) if self.qat else self.mv_head.weight
+            bm = self.mv_head.bias
+            if wm.dtype != hl.dtype:
+                wm = wm.to(hl.dtype)
+                bm = bm.to(hl.dtype)
+            feat_scores = F.linear(hl, wm, bm)  # [B, POLICY_MOVE_FEATS]
+            masks = batch["mv_tact_mask"].to(torch.int32)
+            bits = ((masks.unsqueeze(1) >> self._feat_shifts) & 1).to(feat_scores.dtype)
+            logits = logits + (feat_scores[seg] * bits).sum(dim=1)
         return logits.float(), seg
 
     @torch.no_grad()
     def clip_weights(self):
         self.hidden.emb.weight.clamp_(-QA_CLIP, QA_CLIP)
         self.hidden.bias.clamp_(-BIAS_CLIP, BIAS_CLIP)
+        if self.deep_trunk:
+            self.h1_lin.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+            self.h2_lin.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+            if self.mv_head is not None:
+                self.mv_head.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+            if self.base_out_w is not None:
+                self.base_out_w.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+                self.out_w.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+            else:
+                self.out_w.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+            return
         if self.base_out_w is not None:
             self.base_out_w.weight.clamp_(-QA_CLIP, QA_CLIP)
             self.base_out_b.weight.clamp_(-POLICY_OUT_BIAS_CLIP, POLICY_OUT_BIAS_CLIP)

@@ -1,5 +1,6 @@
 #include "nnue/random_net.h"
 
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -129,6 +130,150 @@ bool WriteRandomPolicyNet(const std::string& path, int l1, bool see_doubling,
   h.bucket_table_id = BucketTableId(see_doubling);
   h.l1[0] = static_cast<uint32_t>(l1);
   h.qb = kPolicyQB;
+  return w.Write(path, h, err);
+}
+
+bool WriteRandomValueNetFS6(const std::string& path, int l1, int l2,
+                            int num_res, uint64_t seed, std::string* err,
+                            bool l2_skip, bool mlh) {
+  SplitMix64 rng{seed ^ 0xf56ULL};
+  const size_t L1 = static_cast<size_t>(l1);
+  const size_t L2 = static_cast<size_t>(l2);
+  const size_t half3 = 3 * L1 / 2;
+  const size_t S = static_cast<size_t>(kValueStacks);
+  std::vector<int8_t> a_w(static_cast<size_t>(kGroupAInputs) * L1);
+  std::vector<int16_t> a_b(L1);
+  std::vector<int8_t> b_w(static_cast<size_t>(kGroupBInputs) * L1);
+  std::vector<int16_t> b_b(L1);
+  std::vector<int8_t> l2_w(S * L2 * half3);
+  std::vector<int32_t> l2_b(S * L2);
+  std::vector<std::vector<int8_t>> rw1(num_res), rw2(num_res);
+  std::vector<std::vector<int32_t>> rb1(num_res), rb2(num_res);
+  std::vector<float> l4_w(S * 3 * L2), l4_b(S * 3);
+  std::vector<float> l2_skip_w;
+  std::vector<float> mlh_w, mlh_b;
+  std::vector<int16_t> pst(static_cast<size_t>(kNumSlots) * 3);
+
+  Fill(a_w, rng, -6, 6);
+  Fill(a_b, rng, 0, 64);
+  Fill(b_w, rng, -6, 6);
+  Fill(b_b, rng, 0, 64);
+  Fill(l2_w, rng, -12, 12);
+  Fill(l2_b, rng, -2048, 2048);
+  for (int r = 0; r < num_res; ++r) {
+    rw1[r].resize(S * L2 * L2);
+    rb1[r].resize(S * L2);
+    rw2[r].resize(S * L2 * L2);
+    rb2[r].resize(S * L2);
+    Fill(rw1[r], rng, -12, 12);
+    Fill(rb1[r], rng, -1024, 1024);
+    Fill(rw2[r], rng, -8, 8);
+    Fill(rb2[r], rng, -1024, 1024);
+  }
+  FillF(l4_w, rng, -0.25f, 0.25f);
+  FillF(l4_b, rng, -0.25f, 0.25f);
+  if (l2_skip) {
+    l2_skip_w.resize(S * 3 * L2);
+    FillF(l2_skip_w, rng, -0.1f, 0.1f);
+  }
+  if (mlh) {
+    mlh_w.resize(S * L2);
+    mlh_b.resize(S);
+    FillF(mlh_w, rng, -0.1f, 0.1f);
+    FillF(mlh_b, rng, 0.3f, 0.8f);
+  }
+  Fill(pst, rng, -8, 8);
+
+  NetWriter w;
+  w.AddTensor("a_w", DType::kI8, {kGroupAInputs, L1}, a_w.data());
+  w.AddTensor("a_b", DType::kI16, {L1}, a_b.data());
+  w.AddTensor("b_w", DType::kI8, {kGroupBInputs, L1}, b_w.data());
+  w.AddTensor("b_b", DType::kI16, {L1}, b_b.data());
+  w.AddTensor("l2_w", DType::kI8, {S, L2, half3}, l2_w.data());
+  w.AddTensor("l2_b", DType::kI32, {S, L2}, l2_b.data());
+  char name[16];
+  for (int r = 0; r < num_res; ++r) {
+    std::snprintf(name, sizeof(name), "r%d_w1", r);
+    w.AddTensor(name, DType::kI8, {S, L2, L2}, rw1[r].data());
+    std::snprintf(name, sizeof(name), "r%d_b1", r);
+    w.AddTensor(name, DType::kI32, {S, L2}, rb1[r].data());
+    std::snprintf(name, sizeof(name), "r%d_w2", r);
+    w.AddTensor(name, DType::kI8, {S, L2, L2}, rw2[r].data());
+    std::snprintf(name, sizeof(name), "r%d_b2", r);
+    w.AddTensor(name, DType::kI32, {S, L2}, rb2[r].data());
+  }
+  w.AddTensor("l4_w", DType::kF32, {S, 3, L2}, l4_w.data());
+  w.AddTensor("l4_b", DType::kF32, {S, 3}, l4_b.data());
+  if (l2_skip) w.AddTensor("l2_skip_w", DType::kF32, {S, 3, L2}, l2_skip_w.data());
+  if (mlh) {
+    w.AddTensor("mlh_w", DType::kF32, {S, 1, L2}, mlh_w.data());
+    w.AddTensor("mlh_b", DType::kF32, {S, 1}, mlh_b.data());
+  }
+  w.AddTensor("pst", DType::kI16, {kNumSlots, 3}, pst.data());
+
+  NetHeader h = BaseHeader(kNetKindValue);
+  h.l1[0] = h.l1[1] = h.l1[2] = static_cast<uint32_t>(l1);
+  h.l1[3] = static_cast<uint32_t>(kValueStacks);
+  h.l2 = static_cast<uint32_t>(l2);
+  h.l3 = static_cast<uint32_t>(num_res);
+  h.qb = kDenseQW;
+  return w.Write(path, h, err);
+}
+
+bool WriteRandomPolicyNetMB4(const std::string& path, int l1, int h1, int h2,
+                             bool see_doubling, bool use_move_feats,
+                             uint64_t seed, std::string* err) {
+  SplitMix64 rng{seed ^ 0x4b4ULL};
+  const size_t L1 = static_cast<size_t>(l1);
+  const size_t H1 = static_cast<size_t>(h1);
+  const size_t H2 = static_cast<size_t>(h2);
+  const size_t rows = see_doubling ? kNumBucketsSee : kNumBuckets;
+  std::vector<int8_t> l1_w(static_cast<size_t>(kPolicyInputs) * L1);
+  std::vector<int16_t> l1_b(L1);
+  std::vector<int8_t> h1_w(H1 * (L1 / 2));
+  std::vector<int32_t> h1_b(H1);
+  std::vector<int8_t> h2_w(H2 * H1);
+  std::vector<int32_t> h2_b(H2);
+  std::vector<int8_t> out_w(rows * H2);
+  std::vector<int32_t> out_b(rows);
+  std::vector<int8_t> mv_w;
+  std::vector<int32_t> mv_b;
+
+  Fill(l1_w, rng, -6, 6);
+  Fill(l1_b, rng, 0, 64);
+  Fill(h1_w, rng, -12, 12);
+  Fill(h1_b, rng, -2048, 2048);
+  Fill(h2_w, rng, -12, 12);
+  Fill(h2_b, rng, -2048, 2048);
+  Fill(out_w, rng, -12, 12);
+  Fill(out_b, rng, -4096, 4096);
+  if (use_move_feats) {
+    mv_w.resize(static_cast<size_t>(kPolicyMoveFeats) * H2);
+    mv_b.resize(kPolicyMoveFeats);
+    Fill(mv_w, rng, -16, 16);
+    Fill(mv_b, rng, -2048, 2048);
+  }
+
+  NetWriter w;
+  w.AddTensor("l1_w", DType::kI8, {kPolicyInputs, L1}, l1_w.data());
+  w.AddTensor("l1_b", DType::kI16, {L1}, l1_b.data());
+  w.AddTensor("h1_w", DType::kI8, {H1, L1 / 2}, h1_w.data());
+  w.AddTensor("h1_b", DType::kI32, {H1}, h1_b.data());
+  w.AddTensor("h2_w", DType::kI8, {H2, H1}, h2_w.data());
+  w.AddTensor("h2_b", DType::kI32, {H2}, h2_b.data());
+  w.AddTensor("out_w", DType::kI8, {rows, H2}, out_w.data());
+  w.AddTensor("out_b", DType::kI32, {rows}, out_b.data());
+  if (use_move_feats) {
+    w.AddTensor("mv_w", DType::kI8, {kPolicyMoveFeats, H2}, mv_w.data());
+    w.AddTensor("mv_b", DType::kI32, {kPolicyMoveFeats}, mv_b.data());
+  }
+
+  NetHeader h = BaseHeader(kNetKindPolicy);
+  h.bucket_table_id = BucketTableId(see_doubling);
+  h.l1[0] = static_cast<uint32_t>(l1);
+  h.l2 = static_cast<uint32_t>(h1);
+  h.l3 = static_cast<uint32_t>(h2);
+  h.qb = kDenseQW;
   return w.Write(path, h, err);
 }
 

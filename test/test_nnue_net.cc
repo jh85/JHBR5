@@ -158,6 +158,101 @@ int main(int argc, char** argv) {
 
   std::remove(vpath.c_str());
   std::remove(ppath.c_str());
+
+  // 5. FS6 INT8 residual ValueNet + MB4 2-layer PolicyNet + tactical move features.
+  {
+    const std::string v6 = tmp + "/jhbr5_test_value_fs6.nn";
+    const std::string p4 = tmp + "/jhbr5_test_policy_mb4.nn";
+    if (!nnue::WriteRandomValueNetFS6(v6, 256, 64, 2, 7, &err, true, true) ||
+        !nnue::WriteRandomPolicyNetMB4(p4, 512, 128, 64, true, true, 7, &err)) {
+      std::printf("FAIL write fs6/mb4 nets: %s\n", err.c_str());
+      return 1;
+    }
+    nnue::NetworkSet nets6;
+    if (!nets6.Load(v6, p4, &err)) {
+      std::printf("FAIL load fs6/mb4 nets: %s\n", err.c_str());
+      return 1;
+    }
+    if (!nets6.value.is_int8_trunk() || nets6.value.num_res_blocks() != 2 ||
+        !nets6.policy.is_deep_trunk() || !nets6.policy.has_move_feats()) {
+      Fail("fs6/mb4 metadata");
+    }
+
+    // 5a. Scalar vs ISA bit-exact parity (Value WDL + MLH, Policy Logits + Logit).
+    std::vector<nnue::Wdl> ref6;
+    for (const ShogiBoard& b : boards) {
+      simd::force_scalar = true;
+      nnue::Evaluator es(nets6);
+      const nnue::Wdl ws = es.Evaluate(b);
+      MoveList moves = const_cast<ShogiBoard&>(b).GenerateLegalMoves();
+      std::vector<float> ls(moves.size()), lv(moves.size());
+      es.Policy(b, moves, ls.data());
+      simd::force_scalar = false;
+      nnue::Evaluator ev(nets6);
+      const nnue::Wdl wv = ev.Evaluate(b);
+      ev.Policy(b, moves, lv.data());
+      if (!SameWdl(ws, wv) || ws.moves_left != wv.moves_left) {
+        Fail("fs6 scalar/isa wdl", b.ToSfen());
+      }
+      if (std::memcmp(ls.data(), lv.data(), moves.size() * sizeof(float)) != 0) {
+        Fail("mb4 scalar/isa policy", b.ToSfen());
+      }
+      if (!moves.empty()) {
+        const float single = ev.policy().Logit(b, moves[0]);
+        if (std::fabs(single - lv[0]) > 1e-6f) Fail("mb4 Logit == Logits[0]", b.ToSfen());
+      }
+      ref6.push_back(wv);
+    }
+
+    // 5b. EvaluateBatch == single Evaluate bit-exact across batch sizes 1, 5, 16, 32, all.
+    for (int bsz : {1, 5, 16, 32, static_cast<int>(boards.size())}) {
+      const int n = std::min(bsz, static_cast<int>(boards.size()));
+      std::vector<nnue::Wdl> batch_out(n);
+      nnue::Evaluator ev(nets6);
+      ev.EvaluateBatch(boards.data(), n, batch_out.data());
+      for (int i = 0; i < n; ++i) {
+        if (!SameWdl(batch_out[i], ref6[i]) ||
+            batch_out[i].moves_left != ref6[i].moves_left) {
+          Fail("fs6 EvaluateBatch == Evaluate", boards[i].ToSfen());
+        }
+      }
+    }
+
+    // 5c. Finny cache along random walks == fresh evaluation for FS6.
+    {
+      nnue::Evaluator cached(nets6);
+      Rng rng{11};
+      for (size_t bi = 0; bi < std::min<size_t>(boards.size(), 16); ++bi) {
+        ShogiBoard b = boards[bi];
+        for (int ply = 0; ply < 8; ++ply) {
+          const nnue::Wdl wc = cached.Evaluate(b);
+          nnue::Evaluator fresh(nets6);
+          const nnue::Wdl wf = fresh.Evaluate(b);
+          if (!SameWdl(wc, wf)) Fail("fs6 finny == scratch", b.ToSfen());
+          MoveList moves = b.GenerateLegalMoves();
+          if (moves.empty()) break;
+          b.DoMove(moves[static_cast<int>(rng.Next() % moves.size())]);
+        }
+      }
+    }
+
+    // 5d. Tactical move-feature bitmask sanity (bishop drop aligning enemy king ray).
+    {
+      ShogiBoard b;
+      // Enemy king on 5a, empty diagonal to 9e, Black has Bishop in hand.
+      b.SetFromSfen("4k4/9/9/9/9/9/9/9/4K4 b B 1");
+      const lczero::Move drop_9e = lczero::Move::Parse("B*9e");
+      const uint32_t mask = nnue::MoveTacticalMask(b, drop_9e);
+      if ((mask & (1u << 0)) == 0) Fail("tact bit0 is_drop");
+      if ((mask & (1u << 3)) == 0) Fail("tact bit3 gives_check");
+      if ((mask & (1u << 18)) == 0) Fail("tact bit18 aligns_enemy_king_ray");
+      if ((mask & (1u << 20)) == 0) Fail("tact bit20 drop_major");
+    }
+
+    std::remove(v6.c_str());
+    std::remove(p4.c_str());
+  }
+
   std::printf("test_nnue_net backend=%s: %zu positions, %s\n", simd::BackendName(), boards.size(),
               failures ? "FAILED" : "ok");
   return failures ? 1 : 0;

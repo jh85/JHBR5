@@ -63,6 +63,7 @@ class NetFile {
   const NetHeader& header() const { return header_; }
 
   bool HasTensor(const char* name) const;
+  bool HasTensor(const char* name, DType dtype) const;
 
   // Returns the tensor payload or nullptr (with *err set) if the name, dtype
   // or shape do not match. `shape` entries of 0 are wildcards.

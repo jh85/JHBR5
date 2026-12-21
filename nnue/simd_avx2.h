@@ -195,9 +195,19 @@ inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* /*packed*/,
   out[3] = HorizontalSum(s3);
 }
 
-// Single-architecture-first fallback: delegate batched INT8 GEMM to scalar
+// Single-architecture-first fallback: delegate INT8 dot/GEMM to scalar
 // reference until an x86-64 AVX2/AVX-512 VNNI micro-kernel is validated on
 // x86 hardware.
+inline int32_t DotI8I8x1(const int8_t* a, const int8_t* b, int n) {
+  return scalar::DotI8I8x1(a, b, n);
+}
+
+inline void DotI8I8x4(const int8_t* a, const int8_t* b0, const int8_t* b1,
+                      const int8_t* b2, const int8_t* b3, int n,
+                      int32_t out[4]) {
+  scalar::DotI8I8x4(a, b0, b1, b2, b3, n, out);
+}
+
 inline size_t GemmPackedBytes(int N, int K) {
   return scalar::GemmPackedBytes(N, K);
 }

@@ -228,15 +228,22 @@ constexpr int BaseBucketOf(int row) {
 // Quantisation & network head constants.
 // ---------------------------------------------------------------------------
 constexpr int kQA = 128;          // L1 weight scale and activation clamp
-constexpr int kPolicyShift = 2;   // pairwise product >> 2 in the policy net (Monty FACTOR = 32)
+constexpr int kDenseQW = 64;      // FS6/MB4 INT8 dense weight scale (shift = 6)
+constexpr int kDenseShift = 6;    // log2(kDenseQW)
+constexpr int kPolicyShift = 2;   // pairwise product >> 2 in the legacy 1-layer policy net (Monty FACTOR = 32)
 constexpr int kPolicyFactor = 32;
-constexpr int kPolicyQB = 128;    // policy readout weight scale
+constexpr int kPolicyQB = 128;    // policy readout weight scale (legacy 1-layer)
 constexpr int kQPst = 256;        // PST skip weight scale
-constexpr int kValueStacks = 8;   // phase-conditioned output stacks (L2 -> L3 -> L4)
+constexpr int kValueStacks = 8;   // phase-conditioned output stacks (L2 -> L3/Res -> L4)
 constexpr int kValueL2 = 32;
-constexpr int kMaxValueL2 = 128;
+constexpr int kMaxValueL2 = 512;
 constexpr int kValueL3 = 64;
 constexpr int kMaxValueL3 = 128;
+constexpr int kMaxValueResBlocks = 4;
+constexpr int kMaxEvalBatch = 32;
+constexpr int kPolicyMoveFeats = 24;
+constexpr int kMaxPolicyH1 = 1024;
+constexpr int kMaxPolicyH2 = 512;
 
 enum class EkMode : uint8_t {
   kNone = 0,       // Legacy FS3 (266,772 Group B inputs, HalfKP)

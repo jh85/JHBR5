@@ -161,6 +161,7 @@ class BatchReader {
     std::vector<int64_t> a_us_kp, a_them_kp;
     std::vector<int64_t> v_bucket(n);
     std::vector<int64_t> mv_bucket, mv_base_bucket, mv_off{0};
+    std::vector<int32_t> mv_tact_mask;
     std::vector<float> mv_visits, score(n), result(n);
     std::vector<int32_t> ply(n), plies_left(n), n_moves(n);
     std::vector<uint8_t> has_dist(n), flags(n);
@@ -211,12 +212,19 @@ class BatchReader {
         // distribution (0 if absent).
         MoveList moves = board.GenerateLegalMoves();
         const nnue::MoveBucketContext mb_ctx = nnue::MakeMoveBucketContext(board);
+        const nnue::MoveTacticalContext tact_ctx =
+            nnue::MakeMoveTacticalContext(board, mb_ctx);
         n_moves[i] = moves.size();
         for (int m = 0; m < moves.size(); ++m) {
-          const int bk = see_ ? nnue::MoveBucketSee(board, mb_ctx, moves[m])
-                              : nnue::MoveBucket(board, mb_ctx, moves[m]);
+          const int base_bk = nnue::MoveBucket(board, mb_ctx, moves[m]);
+          const bool see_good = nnue::MoveSeeGood(board, moves[m]);
+          const int bk = see_ ? (base_bk + (see_good ? nnue::kNumBuckets : 0)) : base_bk;
+          const bool check = nnue::MoveGivesCheck(board, mb_ctx, moves[m]);
+          const uint32_t mask = nnue::MoveTacticalMask(
+              board, mb_ctx, tact_ctx, moves[m], check, see_good);
           mv_bucket.push_back(bk);
           mv_base_bucket.push_back(nnue::BaseBucketOf(bk));
+          mv_tact_mask.push_back(static_cast<int32_t>(mask));
           float visits = 0.0f;
           if (r.dist.empty()) {
             if (move_fallback_ && r.head.move == moves[m].raw()) visits = 1.0f;
@@ -256,6 +264,7 @@ class BatchReader {
     d["flags"] = Vec(flags);
     d["mv_bucket"] = Vec(mv_bucket);
     d["mv_base_bucket"] = Vec(mv_base_bucket);
+    d["mv_tact_mask"] = Vec(mv_tact_mask);
     d["mv_off"] = Vec(mv_off);
     d["mv_visits"] = Vec(mv_visits);
     d["n_moves"] = Vec(n_moves);
@@ -386,6 +395,8 @@ PYBIND11_MODULE(jhbr5, m) {
   m.attr("MAX_ACTIVE_B") = nnue::kMaxActiveB;
   m.attr("MAX_ACTIVE_POLICY") = nnue::kMaxActivePolicy;
   m.attr("QA") = nnue::kQA;
+  m.attr("DENSE_QW") = nnue::kDenseQW;
+  m.attr("DENSE_SHIFT") = nnue::kDenseShift;
   m.attr("POLICY_SHIFT") = nnue::kPolicyShift;
   m.attr("POLICY_FACTOR") = nnue::kPolicyFactor;
   m.attr("POLICY_QB") = nnue::kPolicyQB;
@@ -394,6 +405,10 @@ PYBIND11_MODULE(jhbr5, m) {
   m.attr("MAX_VALUE_L2") = nnue::kMaxValueL2;
   m.attr("VALUE_L3") = nnue::kValueL3;
   m.attr("MAX_VALUE_L3") = nnue::kMaxValueL3;
+  m.attr("MAX_VALUE_RES_BLOCKS") = nnue::kMaxValueResBlocks;
+  m.attr("POLICY_MOVE_FEATS") = nnue::kPolicyMoveFeats;
+  m.attr("MAX_POLICY_H1") = nnue::kMaxPolicyH1;
+  m.attr("MAX_POLICY_H2") = nnue::kMaxPolicyH2;
   m.attr("NET_KIND_VALUE") = nnue::kNetKindValue;
   m.attr("NET_KIND_POLICY") = nnue::kNetKindPolicy;
   m.attr("MAX_LEGAL_MOVES") = lczero::kMaxLegalMoves;
@@ -448,6 +463,22 @@ PYBIND11_MODULE(jhbr5, m) {
     const Move m = Move::Parse(usi);
     return see ? nnue::MoveBucketSee(b, m) : nnue::MoveBucket(b, m);
   }, py::arg("sfen"), py::arg("usi"), py::arg("see") = true);
+  m.def("move_tactical_mask", [](const std::string& sfen, const std::string& usi) {
+    ShogiBoard b = BoardFromSfen(sfen);
+    return static_cast<int32_t>(nnue::MoveTacticalMask(b, Move::Parse(usi)));
+  }, py::arg("sfen"), py::arg("usi"), "24-bit MB4 tactical feature bitmask for one move");
+  m.def("move_tactical_masks", [](const std::string& sfen, const std::vector<std::string>& usis) {
+    ShogiBoard b = BoardFromSfen(sfen);
+    const nnue::MoveBucketContext mb_ctx = nnue::MakeMoveBucketContext(b);
+    const nnue::MoveTacticalContext tact_ctx = nnue::MakeMoveTacticalContext(b, mb_ctx);
+    py::array_t<int32_t> out(static_cast<py::ssize_t>(usis.size()));
+    auto r = out.mutable_unchecked<1>();
+    for (size_t i = 0; i < usis.size(); ++i) {
+      r(static_cast<py::ssize_t>(i)) =
+          static_cast<int32_t>(nnue::MoveTacticalMask(b, mb_ctx, tact_ctx, Move::Parse(usis[i])));
+    }
+    return out;
+  }, py::arg("sfen"), py::arg("usis"), "24-bit MB4 tactical feature bitmasks for a list of moves");
   m.def("see_good", [](const std::string& sfen, const std::string& usi) {
     return nnue::MoveSeeGood(BoardFromSfen(sfen), Move::Parse(usi));
   });

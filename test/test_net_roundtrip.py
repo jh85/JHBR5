@@ -118,7 +118,111 @@ for sfen in sfens:
 
 os.remove(vpath)
 os.remove(ppath)
-print(f"test_net_roundtrip: {len(sfens)} positions, qb={qb}, engine vs integer reference: "
+print(f"test_net_roundtrip (legacy FS5/MB3): {len(sfens)} positions, qb={qb}, engine vs integer reference: "
       f"wdl {max_wdl:.2e} logit {max_logit:.2e}; engine vs float model: wdl {max_wdl_float:.3e} "
       f"logit {max_logit_float:.3e}; {'FAILED' if fails else 'ok'}")
+
+# --- Second round-trip: FS6 INT8 residual ValueNet + MB4 2-layer INT8 PolicyNet ---
+torch.manual_seed(17)
+value6 = ValueNet(256, factorise=True, use_mlh=True, l2=64, use_l2_skip=True,
+                  int8_trunk=True, num_res_blocks=2, qat=True).eval()
+with torch.no_grad():
+    value6.p.weight.uniform_(-0.05, 0.05)
+    value6.kp.weight.uniform_(-0.05, 0.05)
+    value6.kp.weight[-1].zero_()
+    value6.pst.weight.uniform_(-0.4, 0.4)
+    value6.l2_shared.weight.uniform_(-0.4, 0.4)
+    value6.l2_delta_w.uniform_(-0.15, 0.15)
+    value6.l2_delta_b.uniform_(-0.2, 0.2)
+    for blk in value6.res_blocks:
+        blk.w1_shared.weight.uniform_(-0.3, 0.3)
+        blk.w1_delta_w.uniform_(-0.1, 0.1)
+        blk.w2_shared.weight.uniform_(-0.2, 0.2)
+        blk.w2_delta_w.uniform_(-0.08, 0.08)
+    value6.l4_delta_w.uniform_(-0.2, 0.2)
+    value6.l2_skip_shared.weight.uniform_(-0.2, 0.2)
+    value6.l2_skip_delta_w.uniform_(-0.1, 0.1)
+    value6.mlh_delta_w.uniform_(-0.1, 0.1)
+
+policy4 = PolicyNet(512, see=True, factorise=True, h1=128, h2=64,
+                    use_move_feats=True, qat=True).eval()
+with torch.no_grad():
+    policy4.h1_lin.weight.uniform_(-0.3, 0.3)
+    policy4.h2_lin.weight.uniform_(-0.3, 0.3)
+    policy4.out_w.weight.uniform_(-0.15, 0.15)
+    policy4.out_b.weight.uniform_(-0.4, 0.4)
+    policy4.base_out_b.weight.uniform_(-0.4, 0.4)
+    policy4.mv_head.weight.uniform_(-0.3, 0.3)
+    policy4.mv_head.bias.uniform_(-0.3, 0.3)
+
+value6.clip_weights()
+policy4.clip_weights()
+
+v6path = os.path.join(args.tmp, "jhbr5_rt_value_fs6.nn")
+p4path = os.path.join(args.tmp, "jhbr5_rt_policy_mb4.nn")
+qb6 = export_value(value6, v6path, sfens)
+export_policy(policy4, p4path)
+tv6 = quantize_value(value6, qb6)
+tp4 = quantize_policy(policy4)
+
+out6 = subprocess.run([args.eval, v6path, p4path, args.sfens], capture_output=True, text=True, check=True).stdout
+engine6 = {}
+cur = None
+for line in out6.splitlines():
+    tag = line.split()[0]
+    if tag == "S":
+        cur = line[2:]
+        engine6[cur] = {"moves": {}}
+    elif tag == "W":
+        engine6[cur]["wdl"] = np.array([float(x) for x in line.split()[1:]], dtype=np.float32)
+    elif tag == "M":
+        _, usi, logit = line.split()
+        engine6[cur]["moves"][usi] = float(logit)
+
+max_wdl6, max_logit6, max_wdl6_qat, max_logit6_qat = 0.0, 0.0, 0.0, 0.0
+for sfen in sfens:
+    e = engine6[sfen]
+    a_us, a_them, b, b_slots, v_bucket = jhbr5.value_features(sfen)
+    ref_wdl, _ = value_forward_q(tv6, qb6, a_us, a_them, b, b_slots, v_bucket)
+    d = float(np.abs(ref_wdl - e["wdl"]).max())
+    max_wdl6 = max(max_wdl6, d)
+    if d > 2e-5:
+        fails += 1
+        print(f"FAIL fs6 wdl {sfen}: engine {e['wdl']} ref {ref_wdl}")
+    with torch.no_grad():
+        batch = {"a_us_idx": torch.from_numpy(a_us), "a_us_off": torch.tensor([0, len(a_us)]),
+                 "a_them_idx": torch.from_numpy(a_them), "a_them_off": torch.tensor([0, len(a_them)]),
+                 "b_idx": torch.from_numpy(b), "b_off": torch.tensor([0, len(b)]),
+                 "b_slot_idx": torch.from_numpy(b_slots), "b_slot_off": torch.tensor([0, len(b_slots)]),
+                 "v_bucket": torch.tensor([v_bucket], dtype=torch.long)}
+        fl = torch.softmax(value6(batch), dim=1)[0].numpy()
+    max_wdl6_qat = max(max_wdl6_qat, float(np.abs(fl - e["wdl"]).max()))
+
+    moves = jhbr5.legal_moves(sfen)
+    buckets = np.array([jhbr5.move_bucket(sfen, m, True) for m in moves], dtype=np.int64)
+    masks = jhbr5.move_tactical_masks(sfen, moves)
+    p_idx = jhbr5.policy_features(sfen)
+    ref_logits = policy_forward_q(tp4, p_idx, buckets, tact_masks=masks)
+    for m, r in zip(moves, ref_logits):
+        d = abs(float(r) - e["moves"][m])
+        max_logit6 = max(max_logit6, d)
+        if d > 2e-4:
+            fails += 1
+            print(f"FAIL mb4 logit {sfen} {m}: engine {e['moves'][m]} ref {r}")
+    with torch.no_grad():
+        pbatch = {
+            "p_idx": torch.from_numpy(p_idx), "p_off": torch.tensor([0, len(p_idx)]),
+            "mv_bucket": torch.from_numpy(buckets),
+            "mv_seg": torch.zeros(len(moves), dtype=torch.long),
+            "mv_tact_mask": torch.from_numpy(masks),
+        }
+        fl, _ = policy4(pbatch)
+        fl = fl.numpy()
+    max_logit6_qat = max(max_logit6_qat, float(np.abs(fl - np.array([e["moves"][m] for m in moves])).max()))
+
+os.remove(v6path)
+os.remove(p4path)
+print(f"test_net_roundtrip (FS6/MB4): {len(sfens)} positions, qb={qb6}, engine vs integer reference: "
+      f"wdl {max_wdl6:.2e} logit {max_logit6:.2e}; engine vs QAT model: wdl {max_wdl6_qat:.3e} "
+      f"logit {max_logit6_qat:.3e}; {'FAILED' if fails else 'ok'}")
 sys.exit(1 if fails else 0)
