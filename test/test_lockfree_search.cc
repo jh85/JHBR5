@@ -159,6 +159,25 @@ void TestTreeMemoryLimitStops() {
   Check("tree memory limit stops the search early", r.nodes < config.max_nodes);
   Check("tree memory limit is reported",
         r.time_decision.reason == jhbr2::TimeStopReason::kTreeFull);
+
+  // Immediately search after advancing to a non-best child (discarding most of
+  // the full tree into async GC). Must reclaim GC instead of aborting in ~64
+  // playouts with a spurious immediate tree_full.
+  ShogiBoard next = start;
+  auto legal = next.GenerateLegalMoves();
+  Move picked = legal[0];
+  for (int i = 0; i < legal.size(); ++i) {
+    if (legal[i] != r.best_move) {
+      picked = legal[i];
+      break;
+    }
+  }
+  next.DoMove(picked);
+  search.SetMaxNodes(400);
+  const SearchResult r2 = search.Run(next, start.Hash(), {picked});
+  Check("search after tree_full reclaims GC and completes nodes",
+        r2.nodes >= 400 &&
+            r2.time_decision.reason != jhbr2::TimeStopReason::kTreeFull);
 }
 
 void TestLeafTerminalDetection() {

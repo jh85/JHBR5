@@ -236,6 +236,38 @@ void TestExplicitNewGameReset() {
         fresh->child_num == 0);
 }
 
+void TestReclaimGCDrainsDiscardedSubtrees() {
+  using dlshogi_mcts::TreeMemory;
+  constexpr uint64_t kStartKey = 0x789a;
+  ShogiBoard board;
+  board.SetStartPos();
+
+  NodeTree tree;
+  tree.ResetToPosition(kStartKey, {});
+  auto* root = tree.GetCurrentHead();
+  root->ExpandNode(&board);
+  // Build several multi-ply discarded subtrees so GC has real work to drain.
+  for (int i = 1; i < root->child_num; ++i) {
+    auto* c = root->CreateChildNode(i);
+    c->ExpandNode(&board);
+    for (int j = 0; j < std::min<int>(c->child_num, 8); ++j) {
+      auto* gc = c->CreateChildNode(j);
+      gc->ExpandNode(&board);
+    }
+  }
+  TreeMemory::FlushThreadDelta();
+  const size_t peak_bytes = TreeMemory::Bytes().load(std::memory_order_relaxed);
+  Check("expanded tree accounts significant bytes", peak_bytes > 50000);
+
+  const Move keep = root->child[0].move;
+  Check("pruning keeps selected child", tree.ResetToPosition(kStartKey, {keep}));
+  TreeMemory::ReclaimGC(0, 2000, 4);
+  TreeMemory::FlushThreadDelta();
+  const size_t after_bytes = TreeMemory::Bytes().load(std::memory_order_relaxed);
+  Check("ReclaimGC drains pending GC queue", !TreeMemory::HasPendingGC());
+  Check("ReclaimGC reclaims discarded tree bytes", after_bytes < peak_bytes / 4);
+}
+
 }  // namespace
 
 int main() {
@@ -248,6 +280,7 @@ int main() {
   TestDivergenceResetsHead();
   TestChangedStartingPosition();
   TestExplicitNewGameReset();
+  TestReclaimGCDrainsDiscardedSubtrees();
 
   std::printf("\n=== Tree reuse: %d failed ===\n", failures);
   return failures == 0 ? 0 : 1;

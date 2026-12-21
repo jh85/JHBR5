@@ -279,13 +279,35 @@ AdaptiveTimeDecision AdaptiveTimeController::Update(
       std::max(200, budget_.target_stop_ms / 10);
   if (budget_.allow_early_stop &&
       snapshot.elapsed_ms >= budget_.earliest_stop_ms &&
-      snapshot.elapsed_ms < budget_.target_stop_ms &&
-      StableAndDominant(snapshot, budget_.target_stop_ms, stable_required,
-                        0.02f)) {
-    decision_.should_stop = true;
-    decision_.reason = TimeStopReason::kEarlyDominant;
-    decision_.effective_deadline_ms = snapshot.elapsed_ms;
-    return decision_;
+      snapshot.elapsed_ms < budget_.target_stop_ms) {
+    // Only stop before target_stop_ms when the best move is truly dominant:
+    //  1) Project against latest_search_ms when extensions are enabled so
+    //     close visit battles right before target_stop_ms do not short-circuit
+    //     the extension check.
+    //  2) Require >= 2x visit ratio when a second move exists.
+    //  3) Never stop early with a Q inversion (best_q < second_q), and in
+    //     non-decided positions require a real Q advantage (>= +0.005) so
+    //     stale reused visits with tied Q do not cut off sharp middlegames.
+    const int early_horizon_ms =
+        (budget_.allow_extension &&
+         budget_.latest_search_ms > budget_.target_stop_ms)
+            ? budget_.latest_search_ms
+            : budget_.target_stop_ms;
+    const bool has_second = snapshot.second_index >= 0;
+    const bool ratio_ok =
+        !has_second || snapshot.best_visits >= 2 * snapshot.second_visits;
+    const bool decided_q =
+        snapshot.best_q >= 0.98f || snapshot.best_q <= 0.02f;
+    const float min_q_lead = (has_second && !decided_q) ? 0.005f : 0.0f;
+    const bool q_ok =
+        !has_second || snapshot.best_q >= snapshot.second_q + min_q_lead;
+    if (StableAndDominant(snapshot, early_horizon_ms, stable_required, 0.0f) &&
+        ratio_ok && q_ok) {
+      decision_.should_stop = true;
+      decision_.reason = TimeStopReason::kEarlyDominant;
+      decision_.effective_deadline_ms = snapshot.elapsed_ms;
+      return decision_;
+    }
   }
 
   if (snapshot.elapsed_ms < budget_.target_stop_ms) return decision_;
@@ -327,6 +349,7 @@ AdaptiveTimeDecision AdaptiveTimeController::Update(
     }
     decision_.extension_active = true;
     decision_.effective_deadline_ms = extension_deadline_ms_;
+    return decision_;
   }
 
   if (snapshot.elapsed_ms >= extension_deadline_ms_) {
@@ -335,8 +358,12 @@ AdaptiveTimeDecision AdaptiveTimeController::Update(
     return decision_;
   }
 
-  if (StableAndDominant(snapshot, extension_deadline_ms_, stable_required,
-                        0.02f)) {
+  const bool has_second = snapshot.second_index >= 0;
+  const bool ext_ratio_ok =
+      !has_second || snapshot.best_visits * 2 >= snapshot.second_visits * 3;
+  if (ext_ratio_ok &&
+      StableAndDominant(snapshot, extension_deadline_ms_, stable_required,
+                        0.0f)) {
     decision_.should_stop = true;
     decision_.reason = TimeStopReason::kExtensionStable;
     decision_.effective_deadline_ms = snapshot.elapsed_ms;

@@ -448,6 +448,28 @@ SearchResult Search::Run(ShogiBoard board, uint64_t starting_pos_key,
   root_visits_before_ =
       std::max(0, root_->move_count.load(std::memory_order_acquire));
 
+  // If the previous search filled TreeMemoryMB and ResetToPosition() just
+  // queued discarded subtrees for async deletion, reclaim them in parallel
+  // before launching workers so the new move does not immediately abort with
+  // reason=tree_full while garbage is still draining.
+  const size_t tree_limit_bytes = config_.tree_memory_mb * 1024 * 1024;
+  if (tree_limit_bytes > 0 && TreeMemory::HasPendingGC()) {
+    TreeMemory::FlushThreadDelta();
+    const ptrdiff_t used = static_cast<ptrdiff_t>(
+        TreeMemory::Bytes().load(std::memory_order_relaxed));
+    if (used > static_cast<ptrdiff_t>(tree_limit_bytes * 3 / 4)) {
+      int max_wait_ms = 2000;
+      if (config_.time_budget.response_deadline_ms > 0) {
+        max_wait_ms = std::min(
+            max_wait_ms,
+            std::max(50, config_.time_budget.response_deadline_ms / 4));
+      }
+      const int helpers =
+          std::clamp(static_cast<int>(searchers_.size()) / 2, 1, 8);
+      TreeMemory::ReclaimGC(tree_limit_bytes / 2, max_wait_ms, helpers);
+    }
+  }
+
   if (on_search_started) on_search_started();
 
   auto root_legal = root_board_.GenerateLegalMoves();
@@ -816,13 +838,18 @@ void UCTSearcher::ParallelUctSearch() {
           TreeMemory::Bytes().load(std::memory_order_relaxed));
       if (tree_limit_bytes > 0 &&
           used_bytes > static_cast<ptrdiff_t>(tree_limit_bytes)) {
-        owner_->tree_full_.store(true, std::memory_order_release);
+        if (TreeMemory::HasPendingGC()) {
+          TreeMemory::ReclaimGC(tree_limit_bytes * 7 / 8, 50, 1);
+        } else {
+          owner_->tree_full_.store(true, std::memory_order_release);
+        }
       }
       owner_->MaybeOutputInfo();
       owner_->MaybeManageTime();
     }
   }
   flush_stats();
+  TreeMemory::FlushThreadDelta();
 }
 
 // ---------------------------------------------------------------------------

@@ -108,6 +108,14 @@ static_assert(sizeof(child_node_t) <= 24, "child_node_t grew; check the layout")
 // Maintained by uct_node_t allocation/expansion/destruction.
 struct TreeMemory {
   static std::atomic<size_t>& Bytes();
+  // Flush the calling thread's buffered TreeMemory delta into Bytes().
+  static void FlushThreadDelta();
+  // True while NodeGarbageCollector has queued or in-flight subtrees to free.
+  static bool HasPendingGC();
+  // Help drain NodeGarbageCollector (optionally in parallel) until either
+  // Bytes() <= target_bytes, GC is completely idle, or max_wait_ms elapses.
+  static void ReclaimGC(size_t target_bytes, int max_wait_ms,
+                        int max_helpers = 4);
 };
 
 // Node state machine (docs/DESIGN.md §7.2):

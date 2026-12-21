@@ -298,6 +298,90 @@ int main() {
   }
 
   {
+    // Reused subtree inflates best_visits, but Q is tied (0.4454 vs 0.4452):
+    // must NOT stop early.
+    AdaptiveTimeController controller;
+    controller.Reset(policy, 0);
+    RootSearchSnapshot sample;
+    sample.best_index = 0;
+    sample.second_index = 1;
+    controller.Update(sample);
+    sample.elapsed_ms = 400;
+    sample.new_playouts = 400;
+    sample.best_visits = 50000;
+    sample.second_visits = 100;
+    sample.best_q = 0.4454f;
+    sample.second_q = 0.4452f;
+    const auto decision = controller.Update(sample);
+    CheckEqual("tied Q with reused visits does not stop early",
+               decision.should_stop, false);
+  }
+
+  {
+    // Small Q inversion (second_q > best_q) must NEVER trigger early stop.
+    AdaptiveTimeController controller;
+    controller.Reset(policy, 0);
+    RootSearchSnapshot sample;
+    sample.best_index = 0;
+    sample.second_index = 1;
+    controller.Update(sample);
+    sample.elapsed_ms = 400;
+    sample.new_playouts = 400;
+    sample.best_visits = 50000;
+    sample.second_visits = 100;
+    sample.best_q = 0.5187f;
+    sample.second_q = 0.5264f;
+    const auto decision = controller.Update(sample);
+    CheckEqual("small Q inversion does not stop early",
+               decision.should_stop, false);
+  }
+
+  {
+    // Close visit battle right before target_stop_ms must NOT fire early stop
+    // and bypass extension at target_stop_ms.
+    AdaptiveTimeController controller;
+    controller.Reset(policy, 0);
+    RootSearchSnapshot sample;
+    sample.best_index = 0;
+    sample.second_index = 1;
+    controller.Update(sample);
+    sample.elapsed_ms = 950;
+    sample.new_playouts = 950;
+    sample.best_visits = 5500;
+    sample.second_visits = 4700;
+    sample.best_q = 0.55f;
+    sample.second_q = 0.54f;
+    auto decision = controller.Update(sample);
+    CheckEqual("close battle before target does not stop early",
+               decision.should_stop, false);
+    sample.elapsed_ms = 1000;
+    sample.new_playouts = 1000;
+    decision = controller.Update(sample);
+    CheckEqual("close battle at target triggers extension",
+               decision.should_stop, false);
+    CheckEqual("close battle activates extension flag",
+               decision.extension_active, true);
+  }
+
+  {
+    // Single legal move (second_index == -1) still stops early cleanly.
+    AdaptiveTimeController controller;
+    controller.Reset(policy, 0);
+    RootSearchSnapshot sample;
+    sample.best_index = 0;
+    sample.second_index = -1;
+    controller.Update(sample);
+    sample.elapsed_ms = 400;
+    sample.new_playouts = 400;
+    sample.best_visits = 5000;
+    sample.best_q = 0.50f;
+    const auto decision = controller.Update(sample);
+    CheckEqual("single legal move stops early", decision.should_stop, true);
+    CheckEqual("single legal move reason", static_cast<int>(decision.reason),
+               static_cast<int>(TimeStopReason::kEarlyDominant));
+  }
+
+  {
     AdaptiveTimeController controller;
     controller.Reset(policy, 256);
     RootSearchSnapshot sample;

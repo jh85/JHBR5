@@ -1,17 +1,57 @@
 #include "mcts/uct_node.h"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace dlshogi_mcts {
 namespace {
 
+constexpr size_t kChildBytes = sizeof(child_node_t);
+constexpr ptrdiff_t kTreeMemFlushThreshold = 32768;
+
+// Buffer per-thread TreeMemory::Bytes() deltas locally so concurrent node
+// allocations/expansions do not contend on a single global atomic counter.
+struct ThreadTreeMemoryDelta {
+  ptrdiff_t pending = 0;
+  ~ThreadTreeMemoryDelta() { Flush(); }
+  void Add(ptrdiff_t delta) {
+    pending += delta;
+    if (pending >= kTreeMemFlushThreshold ||
+        pending <= -kTreeMemFlushThreshold) {
+      Flush();
+    }
+  }
+  void Flush() {
+    if (pending != 0) {
+      TreeMemory::Bytes().fetch_add(static_cast<size_t>(pending),
+                                    std::memory_order_relaxed);
+      pending = 0;
+    }
+  }
+};
+
+ThreadTreeMemoryDelta& ThreadDelta() {
+  thread_local ThreadTreeMemoryDelta tl_delta;
+  return tl_delta;
+}
+
+inline void AddTreeMemoryBytes(ptrdiff_t delta) { ThreadDelta().Add(delta); }
+
+inline ptrdiff_t CurrentTreeBytes() {
+  return static_cast<ptrdiff_t>(
+      TreeMemory::Bytes().load(std::memory_order_relaxed));
+}
+
 // Releasing a large discarded branch can otherwise consume the next move's
 // time budget. Ownership is transferred here before the new search starts.
+// When TreeMemory approaches the configured cap, Search::Run can also call
+// ReclaimUntil() to drain queued subtrees in parallel before starting workers.
 class NodeGarbageCollector {
  public:
   NodeGarbageCollector() : worker_([this] { Run(); }) {}
@@ -22,16 +62,92 @@ class NodeGarbageCollector {
       stopping_ = true;
     }
     ready_.notify_one();
+    done_cv_.notify_all();
     worker_.join();
   }
 
   void DeleteLater(std::unique_ptr<uct_node_t> node) {
     if (!node) return;
+    // Split one level when detaching a multi-child subtree so a single huge
+    // unplayed sibling can be reclaimed across multiple helper threads.
+    std::vector<std::unique_ptr<uct_node_t>> chunks;
+    if (node->child_num > 1 && node->child) {
+      chunks.reserve(static_cast<size_t>(node->child_num));
+      for (int i = 0; i < node->child_num; ++i) {
+        if (auto c = node->child[i].node.Take()) {
+          chunks.push_back(std::move(c));
+        }
+      }
+      node.reset();  // Now a shallow shell; free immediately.
+    } else {
+      chunks.push_back(std::move(node));
+    }
+    if (chunks.empty()) return;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      pending_.push_back(std::move(node));
+      for (auto& c : chunks) pending_.push_back(std::move(c));
     }
     ready_.notify_one();
+  }
+
+  bool HasPending() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !pending_.empty() || active_workers_ > 0;
+  }
+
+  void ReclaimUntil(size_t target_bytes, int max_wait_ms, int max_helpers) {
+    TreeMemory::FlushThreadDelta();
+    if (CurrentTreeBytes() <= static_cast<ptrdiff_t>(target_bytes)) return;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(max_wait_ms, 0));
+
+    auto drain_loop = [&]() {
+      while (CurrentTreeBytes() > static_cast<ptrdiff_t>(target_bytes)) {
+        std::unique_ptr<uct_node_t> node;
+        {
+          std::unique_lock<std::mutex> lock(mutex_);
+          if (!pending_.empty()) {
+            node = std::move(pending_.front());
+            pending_.pop_front();
+            ++active_workers_;
+          } else if (active_workers_ > 0) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            done_cv_.wait_until(lock, deadline);
+            continue;
+          } else {
+            break;
+          }
+        }
+        node.reset();
+        TreeMemory::FlushThreadDelta();
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          --active_workers_;
+        }
+        done_cv_.notify_all();
+        if (std::chrono::steady_clock::now() >= deadline) break;
+      }
+    };
+
+    size_t queued = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      queued = pending_.size();
+      if (queued == 0 && active_workers_ == 0) return;
+    }
+
+    const int extra_threads =
+        (max_helpers > 1 && queued >= 2)
+            ? static_cast<int>(std::min<size_t>(
+                  static_cast<size_t>(max_helpers - 1), queued - 1))
+            : 0;
+    std::vector<std::thread> helpers;
+    helpers.reserve(static_cast<size_t>(extra_threads));
+    for (int i = 0; i < extra_threads; ++i) {
+      helpers.emplace_back(drain_loop);
+    }
+    drain_loop();
+    for (auto& t : helpers) t.join();
   }
 
  private:
@@ -47,14 +163,23 @@ class NodeGarbageCollector {
         }
         node = std::move(pending_.front());
         pending_.pop_front();
+        ++active_workers_;
       }
       node.reset();
+      TreeMemory::FlushThreadDelta();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        --active_workers_;
+      }
+      done_cv_.notify_all();
     }
   }
 
   std::mutex mutex_;
   std::condition_variable ready_;
+  std::condition_variable done_cv_;
   std::deque<std::unique_ptr<uct_node_t>> pending_;
+  size_t active_workers_ = 0;
   bool stopping_ = false;
   std::thread worker_;
 };
@@ -102,40 +227,18 @@ std::unique_ptr<uct_node_t> child_node_slot_t::Reset(
       node_.exchange(replacement.release(), std::memory_order_acq_rel));
 }
 
-namespace {
-constexpr size_t kChildBytes = sizeof(child_node_t);
-constexpr ptrdiff_t kTreeMemFlushThreshold = 32768;
-
-// Buffer per-thread TreeMemory::Bytes() deltas locally so concurrent node
-// allocations/expansions do not contend on a single global atomic counter.
-struct ThreadTreeMemoryDelta {
-  ptrdiff_t pending = 0;
-  ~ThreadTreeMemoryDelta() { Flush(); }
-  void Add(ptrdiff_t delta) {
-    pending += delta;
-    if (pending >= kTreeMemFlushThreshold ||
-        pending <= -kTreeMemFlushThreshold) {
-      Flush();
-    }
-  }
-  void Flush() {
-    if (pending != 0) {
-      TreeMemory::Bytes().fetch_add(static_cast<size_t>(pending),
-                                    std::memory_order_relaxed);
-      pending = 0;
-    }
-  }
-};
-
-inline void AddTreeMemoryBytes(ptrdiff_t delta) {
-  thread_local ThreadTreeMemoryDelta tl_delta;
-  tl_delta.Add(delta);
-}
-}  // namespace
-
 std::atomic<size_t>& TreeMemory::Bytes() {
   alignas(64) static std::atomic<size_t> bytes{0};
   return bytes;
+}
+
+void TreeMemory::FlushThreadDelta() { ThreadDelta().Flush(); }
+
+bool TreeMemory::HasPendingGC() { return GarbageCollector().HasPending(); }
+
+void TreeMemory::ReclaimGC(size_t target_bytes, int max_wait_ms,
+                           int max_helpers) {
+  GarbageCollector().ReclaimUntil(target_bytes, max_wait_ms, max_helpers);
 }
 
 uct_node_t::uct_node_t() {
