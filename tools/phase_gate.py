@@ -22,7 +22,8 @@ sys.path.insert(0, os.path.join(ROOT, "build"))
 sys.path.insert(0, os.path.join(ROOT, "train"))
 
 from data import RecordDataset  # noqa: E402
-from model import ValueNet, value_loss, value_target  # noqa: E402
+from export import load_checkpoint  # noqa: E402
+from model import value_loss, value_target  # noqa: E402
 
 
 def _filter_ragged(idx, off, keep, n_items):
@@ -163,16 +164,8 @@ def eval_mlh(model, rec_path, max_pos=50000):
 
 
 def eval_ckpt(ckpt_path, data_dir, wdl_lambda):
-    ck = torch.load(ckpt_path, map_location="cpu")
-    b_rows = ck["state_dict"]["b.emb.weight"].shape[0]
-    l2 = ck.get("l2", ck["state_dict"]["l2_shared.weight"].shape[0])
-    l3 = ck.get("l3", ck["state_dict"]["l3_shared.weight"].shape[0])
-    use_mlh = ck.get("use_mlh", "mlh_shared.weight" in ck["state_dict"])
-    use_l2_skip = ck.get("use_l2_skip", "l2_skip_shared.weight" in ck["state_dict"])
-    m = ValueNet(ck["l1"], factorise=ck.get("factorise", True),
-                 use_mlh=use_mlh, group_b_inputs=b_rows, l2=l2, l3=l3,
-                 use_l2_skip=use_l2_skip).cuda().eval()
-    m.load_state_dict(ck["state_dict"])
+    _, m = load_checkpoint(ckpt_path)
+    m = m.cuda().eval()
     res = {}
     res["suisho_1ply"] = eval_suite(
         m, os.path.join(data_dir, "val_suisho_fuka.rec"), wdl_lambda=wdl_lambda, by_phase=True

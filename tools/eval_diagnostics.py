@@ -197,11 +197,15 @@ def eval_models(args):
                 pn = len(p_items)
                 p_idx, p_off = [], [0]
                 mv_bk, mv_off = [], [0]
+                mv_tact = []
+                use_mv_feats = getattr(p_model, "use_move_feats", False)
                 for it in p_items:
                     pf = it["p_feats"]
                     p_idx.append(pf); p_off.append(p_off[-1] + len(pf))
                     bks = it["mv_buckets"]
                     mv_bk.append(bks); mv_off.append(mv_off[-1] + len(bks))
+                    if use_mv_feats:
+                        mv_tact.append(it["mv_tact_mask"])
                 n_moves = [len(it["mv_buckets"]) for it in p_items]
                 seg = torch.repeat_interleave(torch.arange(pn, device=device),
                                               torch.tensor(n_moves, dtype=torch.long, device=device))
@@ -213,6 +217,8 @@ def eval_models(args):
                     "mv_off": torch.tensor(mv_off, dtype=torch.long, device=device),
                     "mv_seg": seg,
                 }
+                if use_mv_feats:
+                    pb["mv_tact_mask"] = torch.from_numpy(np.concatenate(mv_tact)).to(device)
                 logits, _ = p_model(pb)
                 logits_np = logits.cpu().numpy()
                 for i, it in enumerate(p_items):
@@ -268,6 +274,8 @@ def eval_models(args):
                     item["p_ok"] = True
                     item["p_feats"] = jhbr5.policy_features(sfen)
                     item["mv_buckets"] = np.array([jhbr5.move_bucket(sfen, m, see) for m in moves], dtype=np.int64)
+                    if getattr(p_model, "use_move_feats", False):
+                        item["mv_tact_mask"] = jhbr5.move_tactical_masks(sfen, moves)
                     item["mv_visits"] = visits
         item["meta"] = classify_position(sfen, best_usi)
         batch_items.append(item)
