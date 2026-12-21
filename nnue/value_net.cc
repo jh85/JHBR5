@@ -232,4 +232,11 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   return out;
 }
 
+void ValueScratch::EvaluateBatch(const ShogiBoard* boards, int count,
+                                 Wdl* out) {
+  for (int i = 0; i < count; ++i) {
+    out[i] = Evaluate(boards[i]);
+  }
+}
+
 }  // namespace jhbr5::nnue

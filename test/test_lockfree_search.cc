@@ -338,6 +338,29 @@ void TestPvMateSearch() {
         !r2.best_move.is_null() && IsLegalMove(trap, r2.best_move));
 }
 
+void TestBatchedLeafSearch() {
+  ShogiBoard start;
+  start.SetStartPos();
+  SearchConfig config = BaseConfig(4);
+  config.max_nodes = 2000;
+  config.eval_batch_size = 16;
+  Search search(&g_nets, config);
+  const SearchResult r = search.Run(start, start.Hash(), {});
+  CheckResult("batched leaf search (EvalBatchSize=16)", r, start, config.max_nodes);
+
+  // Verify mate-in-1 detection works cleanly with EvalBatchSize=16 too.
+  ShogiBoard mate_pos;
+  Check("batched mate position parses",
+        mate_pos.SetFromSfen("4k4/9/4G4/9/9/9/9/9/8K b G 1"));
+  config.threads = 2;
+  config.max_nodes = 4000;
+  Search mate_search(&g_nets, config);
+  const SearchResult rm = mate_search.Run(mate_pos, mate_pos.Hash(), {});
+  Check("batched search proves mate",
+        !rm.best_move.is_null() && rm.best_move.ToString() == "G*5b" &&
+            rm.score_cp > 3000);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -357,6 +380,7 @@ int main(int argc, char** argv) {
   TestSingleThreadDeterminism();
   TestOptionalMontyFeatures();
   TestTreeMemoryLimitStops();
+  TestBatchedLeafSearch();
   TestLeafTerminalDetection();
   TestAdaptiveDeadlineStopsWorkers();
   TestStartedHookKeepsEarlyStop();

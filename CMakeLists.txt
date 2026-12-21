@@ -21,9 +21,10 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 
 # ---- Instruction set ----
 # JHBR5 selects the SIMD level explicitly (no -march=native) so that binaries
-# for x86 (AVX2 / AVX-512) and ARM64 (NEON / NEON+i8mm) targets are reproducible.
-# The NNUE kernels (nnue/simd*.h) follow the same option; `scalar` keeps the
-# reference kernels only (SSE4.2 is enabled on x86_64 for bitboard code).
+# for x86 (AVX2 / AVX-512) and ARM64 (NEON / NEON+i8mm / NEON+SME) targets are
+# reproducible. The NNUE kernels (nnue/simd*.h) follow the same option; `scalar`
+# keeps the reference kernels only (SSE4.2 is enabled on x86_64 for bitboard code).
+include(CheckCXXCompilerFlag)
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _jhbr5_proc)
 if(_jhbr5_proc MATCHES "^(aarch64|arm64)$")
   set(_jhbr5_default_isa "neon")
@@ -32,6 +33,12 @@ if(_jhbr5_proc MATCHES "^(aarch64|arm64)$")
     if(_jhbr5_cpuinfo MATCHES "atomics" AND _jhbr5_cpuinfo MATCHES "crc32"
        AND _jhbr5_cpuinfo MATCHES "asimddp" AND _jhbr5_cpuinfo MATCHES "i8mm")
       set(_jhbr5_default_isa "neon-i8mm")
+      if(_jhbr5_cpuinfo MATCHES "smei8i32")
+        check_cxx_compiler_flag("-march=armv9-a+lse+dotprod+i8mm+crc+rcpc+sve2+sme" _jhbr5_has_sme_flag)
+        if(_jhbr5_has_sme_flag)
+          set(_jhbr5_default_isa "neon-sme")
+        endif()
+      endif()
     endif()
   endif()
 elseif(_jhbr5_proc MATCHES "^(x86_64|amd64)$")
@@ -39,8 +46,8 @@ elseif(_jhbr5_proc MATCHES "^(x86_64|amd64)$")
 else()
   set(_jhbr5_default_isa "scalar")
 endif()
-set(JHBR5_ISA "${_jhbr5_default_isa}" CACHE STRING "SIMD level: scalar, avx2, avx512, neon or neon-i8mm")
-set_property(CACHE JHBR5_ISA PROPERTY STRINGS scalar avx2 avx512 neon neon-i8mm)
+set(JHBR5_ISA "${_jhbr5_default_isa}" CACHE STRING "SIMD level: scalar, avx2, avx512, neon, neon-i8mm or neon-sme")
+set_property(CACHE JHBR5_ISA PROPERTY STRINGS scalar avx2 avx512 neon neon-i8mm neon-sme)
 if(JHBR5_ISA STREQUAL "avx2")
   if(NOT MSVC)
     add_compile_options(-msse4.2 -mpopcnt -mavx2 -mfma -mbmi -mbmi2)
@@ -59,13 +66,18 @@ elseif(JHBR5_ISA STREQUAL "neon-i8mm")
     add_compile_options(-march=armv8.2-a+lse+dotprod+i8mm+crc+rcpc)
   endif()
   add_compile_definitions(JHBR5_SIMD_NEON)
+elseif(JHBR5_ISA STREQUAL "neon-sme")
+  if(NOT MSVC)
+    add_compile_options(-march=armv9-a+lse+dotprod+i8mm+crc+rcpc+sve2+sme)
+  endif()
+  add_compile_definitions(JHBR5_SIMD_NEON JHBR5_SIMD_SME)
 elseif(JHBR5_ISA STREQUAL "scalar")
   if(_jhbr5_proc MATCHES "^(x86_64|amd64)$" AND NOT MSVC)
     add_compile_options(-msse4.2 -mpopcnt)
   endif()
   add_compile_definitions(JHBR5_SIMD_SCALAR)
 else()
-  message(FATAL_ERROR "JHBR5_ISA must be scalar, avx2, avx512, neon or neon-i8mm (got ${JHBR5_ISA})")
+  message(FATAL_ERROR "JHBR5_ISA must be scalar, avx2, avx512, neon, neon-i8mm or neon-sme (got ${JHBR5_ISA})")
 endif()
 message(STATUS "JHBR5_ISA: ${JHBR5_ISA}")
 

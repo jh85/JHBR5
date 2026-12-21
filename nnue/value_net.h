@@ -58,6 +58,7 @@ class ValueScratch {
   explicit ValueScratch(const ValueNet& net);
 
   Wdl Evaluate(const ShogiBoard& board);
+  void EvaluateBatch(const ShogiBoard* boards, int count, Wdl* out);
 
   // Forget all cached accumulators (e.g. after loading a new net).
   void Reset();

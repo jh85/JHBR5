@@ -64,6 +64,9 @@ struct SearchConfig {
   float max_time = 0.0f;
   jhbr2::TimeBudget time_budget;
   int threads = 1;
+  // Per-worker leaf evaluation mini-batch size (1 = synchronous MCTS; 16 =
+  // batched leaf evaluation for SME / AVX-512 VNNI INT8 GEMM networks).
+  int eval_batch_size = 1;
   int max_moves_to_draw = 100000;
   int leaf_mate_depth = 1;
   // Selective deeper leaf mate search when a fresh leaf evaluates heavily

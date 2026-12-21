@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace jhbr5::simd::scalar {
 
@@ -95,6 +96,30 @@ inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* /*packed*/,
   out[1] = DotI16I8(a, b1, n);
   out[2] = DotI16I8(a, b2, n);
   out[3] = DotI16I8(a, b3, n);
+}
+
+inline size_t GemmPackedBytes(int N, int K) {
+  return static_cast<size_t>(N) * static_cast<size_t>(K);
+}
+
+inline void PackGemmWeights(const int8_t* W, int N, int K, int8_t* packed) {
+  std::memcpy(packed, W, GemmPackedBytes(N, K));
+}
+
+inline void GemmI8I8(const int8_t* A, const int8_t* W_packed, int32_t* C,
+                     int B, int N, int K) {
+  for (int b = 0; b < B; ++b) {
+    const int8_t* a = A + static_cast<size_t>(b) * K;
+    int32_t* c = C + static_cast<size_t>(b) * N;
+    for (int n = 0; n < N; ++n) {
+      const int8_t* w = W_packed + static_cast<size_t>(n) * K;
+      int32_t sum = 0;
+      for (int k = 0; k < K; ++k) {
+        sum += static_cast<int32_t>(a[k]) * static_cast<int32_t>(w[k]);
+      }
+      c[n] = sum;
+    }
+  }
 }
 
 }  // namespace jhbr5::simd::scalar

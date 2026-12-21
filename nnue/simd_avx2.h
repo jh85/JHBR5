@@ -195,4 +195,20 @@ inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* /*packed*/,
   out[3] = HorizontalSum(s3);
 }
 
+// Single-architecture-first fallback: delegate batched INT8 GEMM to scalar
+// reference until an x86-64 AVX2/AVX-512 VNNI micro-kernel is validated on
+// x86 hardware.
+inline size_t GemmPackedBytes(int N, int K) {
+  return scalar::GemmPackedBytes(N, K);
+}
+
+inline void PackGemmWeights(const int8_t* W, int N, int K, int8_t* packed) {
+  scalar::PackGemmWeights(W, N, K, packed);
+}
+
+inline void GemmI8I8(const int8_t* A, const int8_t* W_packed, int32_t* C,
+                     int B, int N, int K) {
+  scalar::GemmI8I8(A, W_packed, C, B, N, K);
+}
+
 }  // namespace jhbr5::simd::avx2

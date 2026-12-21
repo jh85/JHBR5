@@ -233,6 +233,7 @@ void USIEngine::CmdUsi() {
   Send("option name ValueNet type string default nets/value.nn");
   Send("option name PolicyNet type string default nets/policy.nn");
   Send("option name Threads type spin default 1 min 1 max 256");
+  Send("option name EvalBatchSize type spin default 1 min 1 max 32");
   Send("option name EvalCacheMB type spin default 64 min 0 max 65536");
   Send("option name TreeMemoryMB type spin default 4096 min 16 max 1048576");
   Send("option name UseButterfly type check default false");
@@ -531,6 +532,14 @@ void USIEngine::RegisterOptionParsers() {
                            const std::string& value) {
         search_config_.info_interval_ms =
             std::clamp(ParseInt(value), 100, 10000);
+        reset_search();
+        return OptionSetResult::kSetAndLog;
+      };
+
+  option_parsers_["evalbatchsize"] =
+      [this, reset_search](const std::string& /*name*/,
+                           const std::string& value) {
+        search_config_.eval_batch_size = std::clamp(ParseInt(value), 1, 32);
         reset_search();
         return OptionSetResult::kSetAndLog;
       };

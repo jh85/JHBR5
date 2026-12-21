@@ -106,12 +106,46 @@ void RunCase(int n, int seed) {
   Check(std::memcmp(q4_s, q4_v, sizeof(q4_s)) == 0, "DotPolicyHiddenx4", n, seed);
 }
 
+void RunGemmCase(int B, int N, int K, int seed) {
+  using namespace jhbr5;
+  Rng rng{static_cast<uint64_t>(seed) * 1000033ULL + B * 97 + N * 13 + K};
+  nnue::AlignedBuffer<int8_t> A(static_cast<size_t>(B) * K);
+  nnue::AlignedBuffer<int8_t> W(static_cast<size_t>(N) * K);
+  nnue::AlignedBuffer<int8_t> W_packed(simd::GemmPackedBytes(N, K));
+  nnue::AlignedBuffer<int32_t> C_s(static_cast<size_t>(B) * N);
+  nnue::AlignedBuffer<int32_t> C_v(static_cast<size_t>(B) * N);
+  // Activations in [0, 127] (portable int8/uint8 contract), weights [-128, 127].
+  for (size_t i = 0; i < A.size(); ++i) A[i] = static_cast<int8_t>(rng.Int(0, 127));
+  for (size_t i = 0; i < W.size(); ++i) W[i] = static_cast<int8_t>(rng.Int(-128, 127));
+
+  simd::force_scalar = false;
+  simd::PackGemmWeights(W.data(), N, K, W_packed.data());
+  simd::GemmI8I8(A.data(), W.data(), W_packed.data(), C_v.data(), B, N, K);
+
+  simd::force_scalar = true;
+  simd::GemmI8I8(A.data(), W.data(), W_packed.data(), C_s.data(), B, N, K);
+  simd::force_scalar = false;
+
+  if (std::memcmp(C_s.data(), C_v.data(), static_cast<size_t>(B) * N * sizeof(int32_t)) != 0) {
+    std::printf("FAIL GemmI8I8 B=%d N=%d K=%d seed=%d\n", B, N, K, seed);
+    ++failures;
+  }
+}
+
 }  // namespace
 
 int main() {
   for (int n : {256, 512, 1024, 2048}) {
     for (int seed = 0; seed < 8; ++seed) RunCase(n, seed);
   }
+  for (int B : {1, 4, 15, 16, 24, 32}) {
+    for (int N : {16, 32, 64, 96, 256}) {
+      for (int K : {16, 64, 256}) {
+        RunGemmCase(B, N, K, B + N + K);
+      }
+    }
+  }
+  RunGemmCase(16, 256, 2048, 77);
   std::printf("test_nnue_kernels backend=%s: %s\n", jhbr5::simd::BackendName(),
               failures ? "FAILED" : "ok");
   return failures ? 1 : 0;

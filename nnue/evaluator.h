@@ -30,6 +30,9 @@ class Evaluator {
       : value_(nets.value), policy_(nets.policy) {}
 
   Wdl Evaluate(const ShogiBoard& board) { return value_.Evaluate(board); }
+  void EvaluateBatch(const ShogiBoard* boards, int count, Wdl* out) {
+    value_.EvaluateBatch(boards, count, out);
+  }
 
   // logits[i] corresponds to moves[i]; the caller applies softmax/temperature.
   void Policy(const ShogiBoard& board, const MoveList& moves, float* logits) {

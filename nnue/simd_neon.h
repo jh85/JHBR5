@@ -5,8 +5,11 @@
 
 #include <arm_neon.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 namespace jhbr5::simd::neon {
 
@@ -474,6 +477,137 @@ inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* /*packed*/,
   out[1] = vaddvq_s32(vaddq_s32(s1a, s1b));
   out[2] = vaddvq_s32(vaddq_s32(s2a, s2b));
   out[3] = vaddvq_s32(vaddq_s32(s3a, s3b));
+}
+
+#endif
+
+// Batched INT8 GEMM fallback for ARM64 without SME (neon-i8mm / dotprod / neon).
+inline size_t GemmPackedBytes(int N, int K) {
+  return static_cast<size_t>(N) * static_cast<size_t>(K);
+}
+
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+
+inline void PackGemmWeights(const int8_t* W, int N, int K, int8_t* packed) {
+  const int k_blocks = K / 8;
+  for (int n = 0; n < N; n += 2) {
+    const int8_t* r0 = W + static_cast<size_t>(n) * K;
+    const int8_t* r1 = W + static_cast<size_t>(n + 1) * K;
+    int8_t* dst = packed + static_cast<size_t>(n / 2) * k_blocks * 16;
+    for (int kb = 0; kb < k_blocks; ++kb) {
+      std::memcpy(dst + kb * 16 + 0, r0 + kb * 8, 8);
+      std::memcpy(dst + kb * 16 + 8, r1 + kb * 8, 8);
+    }
+  }
+}
+
+inline void GemmI8I8(const int8_t* A, const int8_t* W_packed, int32_t* C,
+                     int B, int N, int K) {
+  const int k_blocks = K / 8;
+  constexpr int kStackMaxK = 4096;
+  alignas(64) int8_t stack_a[2 * kStackMaxK];
+  int8_t* a_pair = stack_a;
+  if (K > kStackMaxK) {
+    thread_local std::vector<int8_t> heap_a;
+    heap_a.resize(static_cast<size_t>(2) * K);
+    a_pair = heap_a.data();
+  }
+
+  for (int b = 0; b < B; b += 2) {
+    const bool has_b1 = (b + 1 < B);
+    const int8_t* a0 = A + static_cast<size_t>(b) * K;
+    const int8_t* a1 = has_b1 ? (A + static_cast<size_t>(b + 1) * K) : nullptr;
+    for (int kb = 0; kb < k_blocks; ++kb) {
+      std::memcpy(a_pair + kb * 16, a0 + kb * 8, 8);
+      if (has_b1) {
+        std::memcpy(a_pair + kb * 16 + 8, a1 + kb * 8, 8);
+      } else {
+        std::memset(a_pair + kb * 16 + 8, 0, 8);
+      }
+    }
+    int32_t* c0 = C + static_cast<size_t>(b) * N;
+    int32_t* c1 = has_b1 ? (C + static_cast<size_t>(b + 1) * N) : nullptr;
+    for (int n = 0; n < N; n += 4) {
+      const int8_t* w0 = W_packed + static_cast<size_t>(n / 2) * k_blocks * 16;
+      const int8_t* w1 = W_packed + static_cast<size_t>(n / 2 + 1) * k_blocks * 16;
+      int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+      for (int kb = 0; kb < k_blocks; ++kb) {
+        const int8x16_t av = vld1q_s8(a_pair + kb * 16);
+        acc0 = vmmlaq_s32(acc0, av, vld1q_s8(w0 + kb * 16));
+        acc1 = vmmlaq_s32(acc1, av, vld1q_s8(w1 + kb * 16));
+      }
+      c0[n + 0] = vgetq_lane_s32(acc0, 0);
+      c0[n + 1] = vgetq_lane_s32(acc0, 1);
+      c0[n + 2] = vgetq_lane_s32(acc1, 0);
+      c0[n + 3] = vgetq_lane_s32(acc1, 1);
+      if (has_b1) {
+        c1[n + 0] = vgetq_lane_s32(acc0, 2);
+        c1[n + 1] = vgetq_lane_s32(acc0, 3);
+        c1[n + 2] = vgetq_lane_s32(acc1, 2);
+        c1[n + 3] = vgetq_lane_s32(acc1, 3);
+      }
+    }
+  }
+}
+
+#elif defined(__ARM_FEATURE_DOTPROD)
+
+inline void PackGemmWeights(const int8_t* W, int N, int K, int8_t* packed) {
+  std::memcpy(packed, W, GemmPackedBytes(N, K));
+}
+
+inline void GemmI8I8(const int8_t* A, const int8_t* W_packed, int32_t* C,
+                     int B, int N, int K) {
+  for (int b = 0; b < B; ++b) {
+    const int8_t* a = A + static_cast<size_t>(b) * K;
+    int32_t* c = C + static_cast<size_t>(b) * N;
+    for (int n = 0; n < N; n += 4) {
+      const int8_t* w0 = W_packed + static_cast<size_t>(n + 0) * K;
+      const int8_t* w1 = W_packed + static_cast<size_t>(n + 1) * K;
+      const int8_t* w2 = W_packed + static_cast<size_t>(n + 2) * K;
+      const int8_t* w3 = W_packed + static_cast<size_t>(n + 3) * K;
+      int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0);
+      int32x4_t s2 = vdupq_n_s32(0), s3 = vdupq_n_s32(0);
+      for (int k = 0; k < K; k += 16) {
+        const int8x16_t av = vld1q_s8(a + k);
+        s0 = vdotq_s32(s0, av, vld1q_s8(w0 + k));
+        s1 = vdotq_s32(s1, av, vld1q_s8(w1 + k));
+        s2 = vdotq_s32(s2, av, vld1q_s8(w2 + k));
+        s3 = vdotq_s32(s3, av, vld1q_s8(w3 + k));
+      }
+      c[n + 0] = vaddvq_s32(s0);
+      c[n + 1] = vaddvq_s32(s1);
+      c[n + 2] = vaddvq_s32(s2);
+      c[n + 3] = vaddvq_s32(s3);
+    }
+  }
+}
+
+#else  // Base ARMv8.0 NEON
+
+inline void PackGemmWeights(const int8_t* W, int N, int K, int8_t* packed) {
+  std::memcpy(packed, W, GemmPackedBytes(N, K));
+}
+
+inline void GemmI8I8(const int8_t* A, const int8_t* W_packed, int32_t* C,
+                     int B, int N, int K) {
+  for (int b = 0; b < B; ++b) {
+    const int8_t* a = A + static_cast<size_t>(b) * K;
+    int32_t* c = C + static_cast<size_t>(b) * N;
+    for (int n = 0; n < N; ++n) {
+      const int8_t* w = W_packed + static_cast<size_t>(n) * K;
+      int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0);
+      for (int k = 0; k < K; k += 16) {
+        const int8x16_t av = vld1q_s8(a + k);
+        const int8x16_t wv = vld1q_s8(w + k);
+        const int16x8_t p0 = vmull_s8(vget_low_s8(av), vget_low_s8(wv));
+        const int16x8_t p1 = vmull_high_s8(av, wv);
+        s0 = vpadalq_s16(s0, p0);
+        s1 = vpadalq_s16(s1, p1);
+      }
+      c[n] = vaddvq_s32(vaddq_s32(s0, s1));
+    }
+  }
 }
 
 #endif

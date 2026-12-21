@@ -28,9 +28,19 @@
 #define JHBR5_SIMD_NS avx512
 #elif defined(JHBR5_SIMD_NEON)
 #include "nnue/simd_neon.h"
+#if defined(JHBR5_SIMD_SME)
+#include "nnue/simd_sme.h"
+#define JHBR5_GEMM_NS sme
+#else
+#define JHBR5_GEMM_NS neon
+#endif
 #define JHBR5_SIMD_NS neon
 #else
 #define JHBR5_SIMD_NS scalar
+#endif
+
+#ifndef JHBR5_GEMM_NS
+#define JHBR5_GEMM_NS JHBR5_SIMD_NS
 #endif
 
 namespace jhbr5::simd {
@@ -44,7 +54,9 @@ inline const char* BackendName() {
 #elif defined(JHBR5_SIMD_AVX512)
   return "avx512";
 #elif defined(JHBR5_SIMD_NEON)
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(JHBR5_SIMD_SME)
+  return "neon-sme";
+#elif defined(__ARM_FEATURE_MATMUL_INT8)
   return "neon-i8mm";
 #elif defined(__ARM_FEATURE_DOTPROD)
   return "neon-dotprod";
@@ -133,6 +145,25 @@ inline void DotPolicyHiddenx4(const int16_t* a, const int8_t* packed,
     return scalar::DotPolicyHiddenx4(a, packed, b0, b1, b2, b3, n, out);
   }
   JHBR5_SIMD_NS::DotPolicyHiddenx4(a, packed, b0, b1, b2, b3, n, out);
+}
+
+// Portable batched INT8 GEMM: C[B][N] = A[B][K] * W[N][K]^T (int32).
+// Constraints: B >= 1, N % 16 == 0, K % 16 == 0.
+// Dense activations should be quantized to [0, 127] so ARM int8xint8 and x86
+// uint8xint8 produce bit-identical results without zero-point offsets.
+inline size_t GemmPackedBytes(int N, int K) {
+  return JHBR5_GEMM_NS::GemmPackedBytes(N, K);
+}
+
+inline void PackGemmWeights(const int8_t* W, int N, int K, int8_t* packed) {
+  if (force_scalar) return scalar::PackGemmWeights(W, N, K, packed);
+  JHBR5_GEMM_NS::PackGemmWeights(W, N, K, packed);
+}
+
+inline void GemmI8I8(const int8_t* A, const int8_t* W_raw,
+                     const int8_t* W_packed, int32_t* C, int B, int N, int K) {
+  if (force_scalar) return scalar::GemmI8I8(A, W_raw, C, B, N, K);
+  JHBR5_GEMM_NS::GemmI8I8(A, W_packed, C, B, N, K);
 }
 
 inline void Prefetch(const void* p) {

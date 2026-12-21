@@ -38,5 +38,10 @@ inline int32_t DotPolicyHiddenx1(const int16_t*, const int8_t*, const int8_t*,
 inline void DotPolicyHiddenx4(const int16_t*, const int8_t*, const int8_t*,
                               const int8_t*, const int8_t*, const int8_t*, int,
                               int32_t[4]) {}
+inline size_t GemmPackedBytes(int N, int K) {
+  return static_cast<size_t>(N) * static_cast<size_t>(K);
+}
+inline void PackGemmWeights(const int8_t*, int, int, int8_t*) {}
+inline void GemmI8I8(const int8_t*, const int8_t*, int32_t*, int, int, int) {}
 
 }  // namespace jhbr5::simd::avx512
