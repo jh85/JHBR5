@@ -35,8 +35,8 @@ from quantized import policy_forward_q, quantize_policy, quantize_value, value_f
 torch.manual_seed(3)
 sfens = [l.split("\t")[0].strip() for l in open(args.sfens) if l.strip()][:32]
 
-value = ValueNet(256, factorise=True, use_mlh=True).eval()
-with torch.no_grad():  # make the factorisers, phase deltas, MLH and PST non-trivial
+value = ValueNet(256, factorise=True, use_mlh=True, l2=64, l3=96, use_l2_skip=True).eval()
+with torch.no_grad():  # make the factorisers, phase deltas, L2 skip, MLH and PST non-trivial
     value.p.weight.uniform_(-0.05, 0.05)
     value.kp.weight.uniform_(-0.05, 0.05)
     value.kp.weight[-1].zero_()
@@ -46,6 +46,8 @@ with torch.no_grad():  # make the factorisers, phase deltas, MLH and PST non-tri
     value.l2_delta_b.uniform_(-0.2, 0.2)
     value.l3_delta_w.uniform_(-0.2, 0.2)
     value.l4_delta_w.uniform_(-0.2, 0.2)
+    value.l2_skip_shared.weight.uniform_(-0.2, 0.2)
+    value.l2_skip_delta_w.uniform_(-0.1, 0.1)
     value.mlh_delta_w.uniform_(-0.1, 0.1)
 policy = PolicyNet(512, see=True, factorise=True).eval()
 with torch.no_grad():

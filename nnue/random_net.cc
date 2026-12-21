@@ -47,10 +47,11 @@ NetHeader BaseHeader(uint32_t kind) {
 }  // namespace
 
 bool WriteRandomValueNet(const std::string& path, int l1, uint64_t seed,
-                         std::string* err, int l2) {
+                         std::string* err, int l2, int l3, bool l2_skip) {
   SplitMix64 rng{seed};
   const size_t L1 = static_cast<size_t>(l1);
   const size_t L2 = static_cast<size_t>(l2);
+  const size_t L3 = static_cast<size_t>(l3);
   const size_t half3 = 3 * L1 / 2;
   const size_t S = static_cast<size_t>(kValueStacks);
   std::vector<int8_t> a_w(static_cast<size_t>(kGroupAInputs) * L1);
@@ -59,8 +60,9 @@ bool WriteRandomValueNet(const std::string& path, int l1, uint64_t seed,
   std::vector<int16_t> b_b(L1);
   std::vector<int16_t> l2_w(S * L2 * half3);
   std::vector<int16_t> l2_b(S * L2);
-  std::vector<float> l3_w(S * static_cast<size_t>(kValueL3) * L2), l3_b(S * kValueL3);
-  std::vector<float> l4_w(S * static_cast<size_t>(3) * kValueL3), l4_b(S * 3);
+  std::vector<float> l3_w(S * L3 * L2), l3_b(S * L3);
+  std::vector<float> l4_w(S * static_cast<size_t>(3) * L3), l4_b(S * 3);
+  std::vector<float> l2_skip_w;
   std::vector<int16_t> pst(static_cast<size_t>(kNumSlots) * 3);
   Fill(a_w, rng, -6, 6);
   Fill(a_b, rng, 0, 64);
@@ -72,6 +74,10 @@ bool WriteRandomValueNet(const std::string& path, int l1, uint64_t seed,
   FillF(l3_b, rng, -0.3f, 0.3f);
   FillF(l4_w, rng, -0.3f, 0.3f);
   FillF(l4_b, rng, -0.3f, 0.3f);
+  if (l2_skip) {
+    l2_skip_w.resize(S * 3 * L2);
+    FillF(l2_skip_w, rng, -0.1f, 0.1f);
+  }
   Fill(pst, rng, -8, 8);
 
   NetWriter w;
@@ -81,17 +87,20 @@ bool WriteRandomValueNet(const std::string& path, int l1, uint64_t seed,
   w.AddTensor("b_b", DType::kI16, {L1}, b_b.data());
   w.AddTensor("l2_w", DType::kI16, {S, L2, half3}, l2_w.data());
   w.AddTensor("l2_b", DType::kI16, {S, L2}, l2_b.data());
-  w.AddTensor("l3_w", DType::kF32, {S, kValueL3, L2}, l3_w.data());
-  w.AddTensor("l3_b", DType::kF32, {S, kValueL3}, l3_b.data());
-  w.AddTensor("l4_w", DType::kF32, {S, 3, kValueL3}, l4_w.data());
+  w.AddTensor("l3_w", DType::kF32, {S, L3, L2}, l3_w.data());
+  w.AddTensor("l3_b", DType::kF32, {S, L3}, l3_b.data());
+  w.AddTensor("l4_w", DType::kF32, {S, 3, L3}, l4_w.data());
   w.AddTensor("l4_b", DType::kF32, {S, 3}, l4_b.data());
+  if (l2_skip) {
+    w.AddTensor("l2_skip_w", DType::kF32, {S, 3, L2}, l2_skip_w.data());
+  }
   w.AddTensor("pst", DType::kI16, {kNumSlots, 3}, pst.data());
 
   NetHeader h = BaseHeader(kNetKindValue);
   h.l1[0] = h.l1[1] = h.l1[2] = static_cast<uint32_t>(l1);
   h.l1[3] = static_cast<uint32_t>(kValueStacks);
   h.l2 = static_cast<uint32_t>(l2);
-  h.l3 = kValueL3;
+  h.l3 = static_cast<uint32_t>(l3);
   h.qb = 256;
   return w.Write(path, h, err);
 }

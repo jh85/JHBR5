@@ -93,15 +93,19 @@ int main(int argc, char** argv) {
     if (Sorted(a_us) != Sorted(fa_us)) Fail("A_us flip invariance", sfen);
     if (Sorted(a_them) != Sorted(fa_them)) Fail("A_them flip invariance", sfen);
 
-    // Every non-king piece is exactly one slot.
-    int pieces = 0;
+    // Every non-king piece plus the opponent king (FS5 HalfKA) is one slot.
+    int non_kings = 0;
     for (Color c : {lczero::BLACK, lczero::WHITE}) {
-      pieces += board.pieces(c).PopCount() - (board.king_square(c).IsValid() ? 1 : 0);
+      non_kings += board.pieces(c).PopCount() - (board.king_square(c).IsValid() ? 1 : 0);
       for (int h = 0; h < kHandKinds; ++h) {
-        pieces += board.hand(c).Count(lczero::PieceType::FromIdx(static_cast<uint8_t>(h + 1)));
+        non_kings += board.hand(c).Count(lczero::PieceType::FromIdx(static_cast<uint8_t>(h + 1)));
       }
     }
-    if (a_us.n != pieces || a_them.n != pieces) Fail("A active count " + std::to_string(a_us.n) + " vs " + std::to_string(pieces), sfen);
+    const int exp_us = non_kings + (board.king_square(~stm).IsValid() ? 1 : 0);
+    const int exp_them = non_kings + (board.king_square(stm).IsValid() ? 1 : 0);
+    if (a_us.n != exp_us || a_them.n != exp_them) {
+      Fail("A active count " + std::to_string(a_us.n) + " vs " + std::to_string(exp_us), sfen);
+    }
 
     FeatureList<kMaxActiveB> b, fb;
     GroupBFeatures(board, &b);

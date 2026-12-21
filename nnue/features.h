@@ -54,22 +54,25 @@ inline bool PolicyMirror(const ShogiBoard& board) {
   return ShouldMirrorKingSq(KingFrameSq(board, board.side_to_move()));
 }
 
-// Group A, from scratch.
+// Group A, from scratch. When `include_opp_king` is true (FS5 HalfKA),
+// also emits the opponent king slot (owner=1, tid=0).
 void GroupAFeatures(const ShogiBoard& board, Color p,
-                    FeatureList<kMaxActiveA>* out);
+                    FeatureList<kMaxActiveA>* out,
+                    bool include_opp_king = true);
 
 // Group A as a diff against `st` (which is updated to the current board).
 // Row indices already include the canonical king bucket base and mirroring
 // (the caller guarantees `st` belongs to that bucket and mirror flag).
 void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
-                FeatureList<128>* adds, FeatureList<128>* subs);
+                FeatureList<128>* adds, FeatureList<128>* subs,
+                bool include_opp_king = true);
 
 // Group B, from scratch (frame = side to move). Returns the number of leading
 // absolute board+hand slot features (all indices < kNumSlots) so ValueScratch
-// can evaluate `pst` without scanning threat/king-zone/entering-king features.
-// `ek_mode` selects FS4G gated EK (default), legacy FS4 ungated, or FS3 none.
+// can evaluate `pst` without scanning threat/king-zone/entering-king/material features.
+// `ek_mode` selects FS5 (default), legacy FS4G, legacy FS4, or legacy FS3.
 int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
-                   EkMode ek_mode = EkMode::kFs4Gated);
+                   EkMode ek_mode = EkMode::kFs5);
 
 // Policy inputs (horizontally-mirrored stm frame).
 void PolicyFeatures(const ShogiBoard& board,

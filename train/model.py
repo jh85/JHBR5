@@ -56,16 +56,19 @@ class SparseGroup(nn.Module):
 
 
 class ValueNet(nn.Module):
-    def __init__(self, l1=1024, factorise=True, sparse=False, use_mlh=False, group_b_inputs=None, l2=None):
+    def __init__(self, l1=1024, factorise=True, sparse=False, use_mlh=False,
+                 group_b_inputs=None, l2=None, l3=None, use_l2_skip=False):
         super().__init__()
         self.l1 = l1
         self.l2 = l2 or jhbr5.VALUE_L2
+        self.l3 = l3 or jhbr5.VALUE_L3
         self.factorise = factorise
         self.use_mlh = use_mlh
+        self.use_l2_skip = use_l2_skip
         self.group_b_inputs = group_b_inputs or jhbr5.GROUP_B_INPUTS
         self.num_stacks = jhbr5.VALUE_STACKS
-        self.a = SparseGroup(jhbr5.GROUP_A_INPUTS, l1, 38, sparse)
-        self.b = SparseGroup(self.group_b_inputs, l1, 130, sparse)
+        self.a = SparseGroup(jhbr5.GROUP_A_INPUTS, l1, 39, sparse)
+        self.b = SparseGroup(self.group_b_inputs, l1, 136, sparse)
         # Factorisers for Group A (folded into `a` at export).
         self.p = nn.EmbeddingBag(jhbr5.NUM_SLOTS, l1, mode="sum", include_last_offset=True, sparse=sparse) if factorise else None
         self.kp = nn.EmbeddingBag(jhbr5.KPREL_INPUTS, l1, mode="sum", include_last_offset=True, sparse=sparse,
@@ -85,17 +88,25 @@ class ValueNet(nn.Module):
         self.l2_delta_w = nn.Parameter(torch.zeros(S, self.l2, half3))
         self.l2_delta_b = nn.Parameter(torch.zeros(S, self.l2))
 
-        self.l3_shared = nn.Linear(self.l2, jhbr5.VALUE_L3)
-        self.l3_delta_w = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L3, self.l2))
-        self.l3_delta_b = nn.Parameter(torch.zeros(S, jhbr5.VALUE_L3))
+        self.l3_shared = nn.Linear(self.l2, self.l3)
+        self.l3_delta_w = nn.Parameter(torch.zeros(S, self.l3, self.l2))
+        self.l3_delta_b = nn.Parameter(torch.zeros(S, self.l3))
 
-        self.l4_shared = nn.Linear(jhbr5.VALUE_L3, 3)
-        self.l4_delta_w = nn.Parameter(torch.zeros(S, 3, jhbr5.VALUE_L3))
+        self.l4_shared = nn.Linear(self.l3, 3)
+        self.l4_delta_w = nn.Parameter(torch.zeros(S, 3, self.l3))
         self.l4_delta_b = nn.Parameter(torch.zeros(S, 3))
 
+        if use_l2_skip:
+            self.l2_skip_shared = nn.Linear(self.l2, 3, bias=False)
+            self.l2_skip_delta_w = nn.Parameter(torch.zeros(S, 3, self.l2))
+            nn.init.zeros_(self.l2_skip_shared.weight)
+        else:
+            self.l2_skip_shared = None
+            self.l2_skip_delta_w = None
+
         if use_mlh:
-            self.mlh_shared = nn.Linear(jhbr5.VALUE_L3, 1)
-            self.mlh_delta_w = nn.Parameter(torch.zeros(S, 1, jhbr5.VALUE_L3))
+            self.mlh_shared = nn.Linear(self.l3, 1)
+            self.mlh_delta_w = nn.Parameter(torch.zeros(S, 1, self.l3))
             self.mlh_delta_b = nn.Parameter(torch.zeros(S, 1))
             # Initialize bias near 0.60 (~60 plies remaining) for fast convergence.
             nn.init.constant_(self.mlh_shared.bias, 0.60)
@@ -127,20 +138,24 @@ class ValueNet(nn.Module):
         w2 = (self.l2_shared.weight.unsqueeze(0) + self.l2_delta_w).reshape(S * self.l2, h.shape[1])
         b2 = (self.l2_shared.bias.unsqueeze(0) + self.l2_delta_b).reshape(S * self.l2)
         x = F.linear(h, w2, b2).view(B, S, self.l2)[ar, v_bucket]
+        sx = screlu(x)
 
-        w3 = (self.l3_shared.weight.unsqueeze(0) + self.l3_delta_w).reshape(S * jhbr5.VALUE_L3, self.l2)
-        b3 = (self.l3_shared.bias.unsqueeze(0) + self.l3_delta_b).reshape(S * jhbr5.VALUE_L3)
-        y = F.linear(screlu(x), w3, b3).view(B, S, jhbr5.VALUE_L3)[ar, v_bucket]
+        w3 = (self.l3_shared.weight.unsqueeze(0) + self.l3_delta_w).reshape(S * self.l3, self.l2)
+        b3 = (self.l3_shared.bias.unsqueeze(0) + self.l3_delta_b).reshape(S * self.l3)
+        y = F.linear(sx, w3, b3).view(B, S, self.l3)[ar, v_bucket]
         sy = screlu(y)
 
-        w4 = (self.l4_shared.weight.unsqueeze(0) + self.l4_delta_w).reshape(S * 3, jhbr5.VALUE_L3)
+        w4 = (self.l4_shared.weight.unsqueeze(0) + self.l4_delta_w).reshape(S * 3, self.l3)
         b4 = (self.l4_shared.bias.unsqueeze(0) + self.l4_delta_b).reshape(S * 3)
         z = F.linear(sy, w4, b4).view(B, S, 3)[ar, v_bucket]
+        if self.l2_skip_shared is not None:
+            ws = (self.l2_skip_shared.weight.unsqueeze(0) + self.l2_skip_delta_w).reshape(S * 3, self.l2)
+            z = z + F.linear(sx, ws).view(B, S, 3)[ar, v_bucket]
         z = z + self.pst(batch["b_slot_idx"], batch["b_slot_off"])
 
         mlh = None
         if self.mlh_shared is not None:
-            wm = (self.mlh_shared.weight.unsqueeze(0) + self.mlh_delta_w).reshape(S, jhbr5.VALUE_L3)
+            wm = (self.mlh_shared.weight.unsqueeze(0) + self.mlh_delta_w).reshape(S, self.l3)
             bm = (self.mlh_shared.bias.unsqueeze(0) + self.mlh_delta_b).reshape(S)
             mlh = F.linear(sy, wm, bm)[ar, v_bucket].float()
         return z.float(), mlh
@@ -194,6 +209,12 @@ class ValueNet(nn.Module):
         w = self.l4_shared.weight.detach().unsqueeze(0) + self.l4_delta_w.detach()
         b = self.l4_shared.bias.detach().unsqueeze(0) + self.l4_delta_b.detach()
         return w, b
+
+    @torch.no_grad()
+    def folded_l2_skip(self):
+        if self.l2_skip_shared is None:
+            return None
+        return self.l2_skip_shared.weight.detach().unsqueeze(0) + self.l2_skip_delta_w.detach()
 
     @torch.no_grad()
     def folded_mlh(self):

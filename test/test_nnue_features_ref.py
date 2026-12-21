@@ -25,8 +25,12 @@ THREAT_CLASSES = 16
 KING_ZONE_OFF = NUM_SLOTS + 2 * PAIRS_PER_OWNER * THREAT_CLASSES
 KING_ZONE_INPUTS = 192 + 256 + 24 + 18 + 4 + 224 + 224 + 56 + 96 + 32 + 6
 ENTERING_KING_INPUTS = 2 * 44
+MATERIAL_OFF = KING_ZONE_OFF + KING_ZONE_INPUTS + ENTERING_KING_INPUTS
+MATERIAL_INPUTS = 41 + 33 + 21 + 21 + 24
 GROUP_A = KING_BUCKETS * NUM_SLOTS
-GROUP_B = KING_ZONE_OFF + KING_ZONE_INPUTS + ENTERING_KING_INPUTS
+GROUP_B = MATERIAL_OFF + MATERIAL_INPUTS
+BOARD_MAT_W = [0, 1, 3, 4, 5, 8, 10, 6, 6, 6, 6, 6, 11, 13]
+HAND_MAT_W = [1, 3, 4, 5, 8, 10, 6]
 
 POLICY_BOARD = 2 * 14 * 81 * 4
 POLICY_HAND_OFF = POLICY_BOARD
@@ -204,9 +208,10 @@ def fnv1a(h, data):
 
 def feature_set_id():
     h = 2166136261
-    h = fnv1a(h, b"JHBR5-FS4G")
+    h = fnv1a(h, b"JHBR5-FS5")
     for v in (KING_BUCKETS, VALUE_STACKS, NUM_SLOTS, GROUP_A, GROUP_B,
-              KING_ZONE_INPUTS, ENTERING_KING_INPUTS, POLICY_INPUTS, THREAT_CLASSES):
+              KING_ZONE_INPUTS, ENTERING_KING_INPUTS, MATERIAL_INPUTS,
+              POLICY_INPUTS, THREAT_CLASSES):
         h = fnv1a(h, struct.pack("<i", v))
     flat = b"".join(struct.pack("<i", T["off"][t][s]) for t in range(14) for s in range(81))
     return fnv1a(h, flat)
@@ -356,7 +361,7 @@ def group_a(pos, p):
     base = kb * NUM_SLOTS
     out = []
     for s, (c, idx) in pos.board.items():
-        if idx == 8:
+        if idx == 8 and c == p:
             continue
         out.append(base + slot(int(c != p), tid(idx), frame_sq_m(p, s, mir)))
     for c in (BLACK, WHITE):
@@ -369,13 +374,23 @@ def group_a(pos, p):
 def group_b(pos):
     stm = pos.stm
     out = []
+    mat_total = [0, 0]
+    hand_mat = [0, 0]
     for s, (c, idx) in pos.board.items():
-        if idx != 8:
-            out.append(slot(int(c != stm), tid(idx), frame_sq(stm, s)))
+        owner = int(c != stm)
+        t = tid(idx)
+        out.append(slot(owner, t, frame_sq(stm, s)))
+        mat_total[owner] += BOARD_MAT_W[t]
     for c in (BLACK, WHITE):
+        owner = int(c != stm)
         for h in range(7):
-            for k in range(1, pos.hand[c][h] + 1):
-                out.append(hand_slot(int(c != stm), h, k))
+            cnt = pos.hand[c][h]
+            if cnt > 0:
+                hm = cnt * HAND_MAT_W[h]
+                mat_total[owner] += hm
+                hand_mat[owner] += hm
+                for k in range(1, cnt + 1):
+                    out.append(hand_slot(owner, h, k))
     for s, (c, idx) in pos.board.items():
         owner = int(c != stm)
         for to in attacks(idx, c, s, pos.occ) & pos.occ:
@@ -389,6 +404,7 @@ def group_b(pos):
               WHITE: pos.attacked_by(WHITE, include_king=False)}
     all_sq = set(range(81))
     empty_sq = all_sq - pos.occ
+    king_surplus = [0, 0]
     for ko in (0, 1):
         kc = stm if ko == 0 else 1 - stm
         atk = 1 - kc
@@ -424,6 +440,7 @@ def group_b(pos):
             else:
                 st = 0
             out.append(KING_ZONE_OFF + (ko * 8 + d) * 12 + st)
+        king_surplus[ko] = surplus
         out.append(KING_ZONE_OFF + 448 + ko * 12 + min(surplus, 11))
         out.append(KING_ZONE_OFF + 472 + ko * 9 + esc)
         checkers = pos.attackers_to(ksq, atk)
@@ -509,6 +526,20 @@ def group_b(pos):
                 out.append(base + 42)
             if pts >= 31:
                 out.append(base + 43)
+
+    # FS5 material-balance, hand-power & material-vs-king-pressure features
+    mat_diff = mat_total[0] - mat_total[1]
+    hand_diff = hand_mat[0] - hand_mat[1]
+    out.append(MATERIAL_OFF + 0 + max(-20, min(20, mat_diff)) + 20)
+    out.append(MATERIAL_OFF + 41 + max(-16, min(16, hand_diff)) + 16)
+    out.append(MATERIAL_OFF + 74 + min(hand_mat[0], 20))
+    out.append(MATERIAL_OFF + 95 + min(hand_mat[1], 20))
+    mat_tier = 0 if mat_diff <= -4 else (2 if mat_diff >= 4 else 1)
+    for ko in (0, 1):
+        kc = stm if ko == 0 else 1 - stm
+        if kc not in pos.king:
+            continue
+        out.append(MATERIAL_OFF + 116 + ko * 12 + mat_tier * 4 + min(king_surplus[ko], 3))
     return sorted(out)
 
 

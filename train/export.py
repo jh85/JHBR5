@@ -28,9 +28,12 @@ def load_checkpoint(path):
     if ck["net"] == "value":
         b_rows = ck["state_dict"]["b.emb.weight"].shape[0]
         l2 = ck.get("l2", ck["state_dict"]["l2_shared.weight"].shape[0])
+        l3 = ck.get("l3", ck["state_dict"]["l3_shared.weight"].shape[0])
         use_mlh = ck.get("use_mlh", "mlh_shared.weight" in ck["state_dict"])
+        use_l2_skip = ck.get("use_l2_skip", "l2_skip_shared.weight" in ck["state_dict"])
         model = ValueNet(ck["l1"], factorise=ck.get("factorise", True),
-                         use_mlh=use_mlh, group_b_inputs=b_rows, l2=l2)
+                         use_mlh=use_mlh, group_b_inputs=b_rows, l2=l2, l3=l3,
+                         use_l2_skip=use_l2_skip)
     else:
         model = PolicyNet(ck["l1"], see=ck.get("see", True), factorise=ck.get("factorise", True))
     model.load_state_dict(ck["state_dict"])
@@ -43,8 +46,9 @@ def export_value(model, out_path, calib_sfens, max_qb=1024):
     qb = calibrate_qb(model, feats, max_qb=max_qb)
     t = quantize_value(model, qb)
     l2 = getattr(model, "l2", jhbr5.VALUE_L2)
+    l3 = getattr(model, "l3", jhbr5.VALUE_L3)
     jhbr5.write_net(out_path, jhbr5.NET_KIND_VALUE, [model.l1, model.l1, model.l1, model.num_stacks],
-                    l2, jhbr5.VALUE_L3, jhbr5.QA, qb, jhbr5.Q_PST, False, t)
+                    l2, l3, jhbr5.QA, qb, jhbr5.Q_PST, False, t)
     return qb
 
 

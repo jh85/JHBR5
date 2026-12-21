@@ -19,11 +19,18 @@ PairTables g_pairs;
 Bitboard g_below_mask[81];
 uint32_t g_feature_set_id = 0;
 uint32_t g_value_feature_set_id = 0;
+uint32_t g_value_fs4g_feature_set_id = 0;
 uint32_t g_value_fs4_feature_set_id = 0;
 uint32_t g_value_fs3_feature_set_id = 0;
 uint32_t g_policy_feature_set_id = 0;
 uint32_t g_bucket_table_id[2] = {0, 0};
 bool g_initialized = false;
+
+// Standard Shogi material weights for FS5 material/hand-balance features:
+// tid: 0 K, 1 P, 2 L, 3 N, 4 S, 5 B, 6 R, 7 G, 8 +P, 9 +L, 10 +N, 11 +S, 12 +B, 13 +R
+constexpr int kBoardMatWeight[kTypeIds] = {0, 1, 3, 4, 5, 8, 10, 6, 6, 6, 6, 6, 11, 13};
+// hand kind: 0 P, 1 L, 2 N, 3 S, 4 B, 5 R, 6 G
+constexpr int kHandMatWeight[kHandKinds] = {1, 3, 4, 5, 8, 10, 6};
 
 constexpr int kRingDf[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
 constexpr int kRingDr[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
@@ -142,31 +149,47 @@ void Init() {
   InitPairs();
   InitMoveBuckets();
 
-  // Current FS4G ValueNet feature-set id (gated EK: king_rank <= 3).
+  // Current FS5 ValueNet feature-set id (HalfKA + gated EK + material/hand-vs-king).
+  uint32_t h5 = 2166136261u;
+  h5 = Fnv1a(h5, "JHBR5-FS5", 9);
+  h5 = FnvInt(h5, kKingBuckets);
+  h5 = FnvInt(h5, kValueStacks);
+  h5 = FnvInt(h5, kNumSlots);
+  h5 = FnvInt(h5, kGroupAInputs);
+  h5 = FnvInt(h5, kGroupBInputs);
+  h5 = FnvInt(h5, kKingZoneInputs);
+  h5 = FnvInt(h5, kEnteringKingInputs);
+  h5 = FnvInt(h5, kMaterialInputs);
+  h5 = FnvInt(h5, kPolicyInputs);
+  h5 = FnvInt(h5, kThreatClasses);
+  h5 = Fnv1a(h5, g_pairs.off, sizeof(g_pairs.off));
+  g_feature_set_id = h5;
+  g_value_feature_set_id = h5;
+
+  // Legacy FS4G ValueNet feature-set id (gated EK, HalfKP) so week_g1/week_g2 stay loadable.
   uint32_t h = 2166136261u;
   h = Fnv1a(h, "JHBR5-FS4G", 10);
   h = FnvInt(h, kKingBuckets);
   h = FnvInt(h, kValueStacks);
   h = FnvInt(h, kNumSlots);
   h = FnvInt(h, kGroupAInputs);
-  h = FnvInt(h, kGroupBInputs);
+  h = FnvInt(h, kGroupBInputsFS4);
   h = FnvInt(h, kKingZoneInputs);
   h = FnvInt(h, kEnteringKingInputs);
   h = FnvInt(h, kPolicyInputs);
   h = FnvInt(h, kThreatClasses);
   h = Fnv1a(h, g_pairs.off, sizeof(g_pairs.off));
-  g_feature_set_id = h;
-  g_value_feature_set_id = h;
+  g_value_fs4g_feature_set_id = h;
 
   // Legacy FS4 (ungated EK) ValueNet feature-set id so existing FS4 v2 nets
-  // stay seamlessly loadable alongside FS4G and FS3 ValueNets.
+  // stay seamlessly loadable alongside FS5, FS4G and FS3 ValueNets.
   uint32_t hv4 = 2166136261u;
   hv4 = Fnv1a(hv4, "JHBR5-FS4", 9);
   hv4 = FnvInt(hv4, kKingBuckets);
   hv4 = FnvInt(hv4, kValueStacks);
   hv4 = FnvInt(hv4, kNumSlots);
   hv4 = FnvInt(hv4, kGroupAInputs);
-  hv4 = FnvInt(hv4, kGroupBInputs);
+  hv4 = FnvInt(hv4, kGroupBInputsFS4);
   hv4 = FnvInt(hv4, kKingZoneInputs);
   hv4 = FnvInt(hv4, kEnteringKingInputs);
   hv4 = FnvInt(hv4, kPolicyInputs);
@@ -227,6 +250,11 @@ uint32_t FeatureSetId() {
 uint32_t ValueFeatureSetId() {
   assert(g_initialized);
   return g_value_feature_set_id;
+}
+
+uint32_t ValueFeatureSetIdFS4G() {
+  assert(g_initialized);
+  return g_value_fs4g_feature_set_id;
 }
 
 uint32_t ValueFeatureSetIdFS4() {
@@ -294,13 +322,14 @@ int ValueBucket(const ShogiBoard& board) {
 }
 
 void GroupAFeatures(const ShogiBoard& board, Color p,
-                    FeatureList<kMaxActiveA>* out) {
+                    FeatureList<kMaxActiveA>* out, bool include_opp_king) {
   out->Clear();
   bool mirror = false;
   const int base = KingBucket(board, p, &mirror) * kNumSlots;
   for (Color c : {BLACK, WHITE}) {
     const int owner = c != p;
-    for (int tid = 1; tid < kTypeIds; ++tid) {
+    const int tid_start = (include_opp_king && owner == 1) ? 0 : 1;
+    for (int tid = tid_start; tid < kTypeIds; ++tid) {
       Bitboard bb = board.pieces(c, TypeFromId(tid));
       while (bb.Any()) {
         const Square sq = bb.Pop();
@@ -316,14 +345,16 @@ void GroupAFeatures(const ShogiBoard& board, Color p,
 }
 
 void GroupADiff(const ShogiBoard& board, Color p, FrameState* st,
-                FeatureList<128>* adds, FeatureList<128>* subs) {
+                FeatureList<128>* adds, FeatureList<128>* subs,
+                bool include_opp_king) {
   adds->Clear();
   subs->Clear();
   bool mirror = false;
   const int base = KingBucket(board, p, &mirror) * kNumSlots;
   for (Color c : {BLACK, WHITE}) {
     const int owner = c != p;
-    for (int tid = 1; tid < kTypeIds; ++tid) {
+    const int tid_start = (include_opp_king && owner == 1) ? 0 : 1;
+    for (int tid = tid_start; tid < kTypeIds; ++tid) {
       const Bitboard cur = board.pieces(c, TypeFromId(tid));
       const Bitboard old = st->pieces[owner][tid];
       Bitboard diff = cur ^ old;
@@ -358,22 +389,35 @@ int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
   out->Clear();
   const Color stm = board.side_to_move();
   const Bitboard occ = board.occupied();
+  const bool half_ka = HasHalfKA(ek_mode);
 
   // 1. Absolute board + hand slots (all indices < kNumSlots). Emitted first so
   //    ValueScratch can evaluate the clamped PST skip over [0, n_slots).
+  //    In FS5 (HalfKA), tid=0 (both kings) is included and material/hand totals
+  //    are accumulated in the same pass.
+  int mat_total[2] = {0, 0};
+  int hand_mat[2] = {0, 0};
+  const int tid_start = half_ka ? 0 : 1;
   for (Color c : {BLACK, WHITE}) {
     const int owner = c != stm;
-    for (int tid = 1; tid < kTypeIds; ++tid) {
+    for (int tid = tid_start; tid < kTypeIds; ++tid) {
       Bitboard bb = board.pieces(c, TypeFromId(tid));
+      const int w = kBoardMatWeight[tid];
       while (bb.Any()) {
         const Square sq = bb.Pop();
         out->Push(BoardSlot(owner, tid, FrameSq(stm, sq)));
+        mat_total[owner] += w;
       }
     }
     const lczero::Hand hand = board.hand(c);
     for (int h = 0; h < kHandKinds; ++h) {
       const int cnt = hand.Count(HandKindType(h));
-      for (int k = 1; k <= cnt; ++k) out->Push(HandSlot(owner, h, k));
+      if (cnt > 0) {
+        const int hm = cnt * kHandMatWeight[h];
+        mat_total[owner] += hm;
+        hand_mat[owner] += hm;
+        for (int k = 1; k <= cnt; ++k) out->Push(HandSlot(owner, h, k));
+      }
     }
   }
   const int n_slots = out->n;
@@ -474,6 +518,7 @@ int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
   static_assert(kOffPinned + kKingZonePinnedInputs == kKingZoneInputs);
 
   const Bitboard empty_bb = ~occ;
+  int king_surplus[2] = {0, 0};
   for (int ko = 0; ko < 2; ++ko) {
     const Color kc = king_color[ko];
     const Color atk = ~kc;
@@ -524,6 +569,7 @@ int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
       }
       out->Push(kKingZoneOff + kOffRing + (ko * 8 + d) * kKingRingStates + state);
     }
+    king_surplus[ko] = surplus;
     out->Push(kKingZoneOff + kOffSurplus + ko * 12 + std::min(surplus, 11));
     out->Push(kKingZoneOff + kOffEscape + ko * 9 + escape_cnt);
 
@@ -613,7 +659,7 @@ int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
       const Square ksq = board.king_square(kc);
       if (!ksq.IsValid()) continue;
       const int k_rank = FrameSq(kc, ksq) % 9;
-      if (ek_mode == EkMode::kFs4Gated && k_rank > 3) continue;
+      if ((ek_mode == EkMode::kFs4Gated || ek_mode == EkMode::kFs5) && k_rank > 3) continue;
       const auto ek = board.ComputeEnteringKingInfo(kc);
       if (ek.king_in_camp) {
         out->Push(base + 0);
@@ -635,6 +681,26 @@ int GroupBFeatures(const ShogiBoard& board, FeatureList<kMaxActiveB>* out,
         if (ek.points >= 28) out->Push(base + 42);
         if (ek.points >= 31) out->Push(base + 43);
       }
+    }
+  }
+
+  // 5. Material-balance, hand-power & material-vs-king-pressure features (JHBR5-FS5).
+  if (HasMaterialFeatures(ek_mode)) {
+    const int mat_diff = mat_total[0] - mat_total[1];
+    const int hand_diff = hand_mat[0] - hand_mat[1];
+    const int net_mat_bin = std::clamp(mat_diff, -20, 20) + 20;
+    const int net_hand_bin = std::clamp(hand_diff, -16, 16) + 16;
+    const int h_us_bin = std::min(hand_mat[0], 20);
+    const int h_them_bin = std::min(hand_mat[1], 20);
+    out->Push(kMaterialOff + 0 + net_mat_bin);
+    out->Push(kMaterialOff + 41 + net_hand_bin);
+    out->Push(kMaterialOff + 74 + h_us_bin);
+    out->Push(kMaterialOff + 95 + h_them_bin);
+    const int mat_tier = (mat_diff <= -4) ? 0 : ((mat_diff >= 4) ? 2 : 1);
+    for (int ko = 0; ko < 2; ++ko) {
+      if (!king_sq[ko].IsValid()) continue;
+      const int s_tier = std::min(king_surplus[ko], 3);
+      out->Push(kMaterialOff + 116 + ko * 12 + mat_tier * 4 + s_tier);
     }
   }
 

@@ -347,7 +347,8 @@ void WriteNet(const std::string& path, int kind, const std::vector<uint32_t>& l1
   }
   nnue::NetHeader h{};
   h.kind = static_cast<uint32_t>(kind);
-  h.feature_set_id = nnue::FeatureSetId();
+  h.feature_set_id = (kind == nnue::kNetKindPolicy) ? nnue::PolicyFeatureSetId()
+                                                    : nnue::ValueFeatureSetId();
   h.bucket_table_id = kind == nnue::kNetKindPolicy ? nnue::BucketTableId(see) : 0;
   for (size_t k = 0; k < l1.size() && k < 4; ++k) h.l1[k] = l1[k];
   h.l2 = static_cast<uint32_t>(l2);
@@ -369,9 +370,12 @@ PYBIND11_MODULE(jhbr5, m) {
   m.attr("VALUE_STACKS") = nnue::kValueStacks;
   m.attr("GROUP_A_INPUTS") = nnue::kGroupAInputs;
   m.attr("GROUP_B_INPUTS") = nnue::kGroupBInputs;
+  m.attr("GROUP_B_INPUTS_FS4") = nnue::kGroupBInputsFS4;
   m.attr("GROUP_B_INPUTS_FS3") = nnue::kGroupBInputsFS3;
   m.attr("KING_ZONE_INPUTS") = nnue::kKingZoneInputs;
   m.attr("ENTERING_KING_INPUTS") = nnue::kEnteringKingInputs;
+  m.attr("MATERIAL_OFF") = nnue::kMaterialOff;
+  m.attr("MATERIAL_INPUTS") = nnue::kMaterialInputs;
   m.attr("POLICY_INPUTS") = nnue::kPolicyInputs;
   m.attr("NUM_SLOTS") = nnue::kNumSlots;
   m.attr("BASE_BUCKETS") = nnue::kBaseBuckets;
@@ -387,7 +391,9 @@ PYBIND11_MODULE(jhbr5, m) {
   m.attr("POLICY_QB") = nnue::kPolicyQB;
   m.attr("Q_PST") = nnue::kQPst;
   m.attr("VALUE_L2") = nnue::kValueL2;
+  m.attr("MAX_VALUE_L2") = nnue::kMaxValueL2;
   m.attr("VALUE_L3") = nnue::kValueL3;
+  m.attr("MAX_VALUE_L3") = nnue::kMaxValueL3;
   m.attr("NET_KIND_VALUE") = nnue::kNetKindValue;
   m.attr("NET_KIND_POLICY") = nnue::kNetKindPolicy;
   m.attr("MAX_LEGAL_MOVES") = lczero::kMaxLegalMoves;

@@ -122,8 +122,18 @@ constexpr int kGroupBInputsFS3 = kKingZoneOff + kKingZoneInputs;                
 constexpr int kEnteringKingOff = kGroupBInputsFS3;                              // 266,772
 constexpr int kEnteringKingPerSide = 1 + 1 + 12 + 25 + 5;                       // 44
 constexpr int kEnteringKingInputs = 2 * kEnteringKingPerSide;                   // 88
-constexpr int kGroupBInputs = kEnteringKingOff + kEnteringKingInputs;           // 266,860
-constexpr int kMaxActiveB = 896;        // 38 slots + threat pairs + FS3 king-zone + FS4 EK
+constexpr int kGroupBInputsFS4 = kEnteringKingOff + kEnteringKingInputs;        // 266,860
+
+// Material-balance, hand-power & material-vs-king-pressure features (JHBR5-FS5):
+//   0..40   : net material balance (mat_us - mat_them) clamped [-20, +20] (41)
+//   41..73  : net hand power (hand_us - hand_them) clamped [-16, +16] (33)
+//   74..94  : stm hand power clamped [0, 20] (21)
+//   95..115 : opp hand power clamped [0, 20] (21)
+//   116..139: 2 kings x 3 mat tiers (<= -4, -3..+3, >= +4) x 4 surplus tiers (0..3+) (24)
+constexpr int kMaterialOff = kGroupBInputsFS4;                                  // 266,860
+constexpr int kMaterialInputs = 41 + 33 + 21 + 21 + 24;                         // 140
+constexpr int kGroupBInputs = kMaterialOff + kMaterialInputs;                   // 267,000
+constexpr int kMaxActiveB = 896;        // 40 slots + threat pairs + FS3 king-zone + FS4 EK + FS5 mat
 
 // Threat target class: P 0, L 1, N 2, S 3, gold-like 4, bishop-like 5,
 // rook-like 6, king 7.
@@ -226,12 +236,17 @@ constexpr int kValueStacks = 8;   // phase-conditioned output stacks (L2 -> L3 -
 constexpr int kValueL2 = 32;
 constexpr int kMaxValueL2 = 128;
 constexpr int kValueL3 = 64;
+constexpr int kMaxValueL3 = 128;
 
 enum class EkMode : uint8_t {
-  kNone = 0,       // Legacy FS3 (266,772 Group B inputs)
-  kFs4All = 1,     // Legacy FS4 (266,860 Group B inputs, ungated EK)
-  kFs4Gated = 2,   // FS4G (266,860 Group B inputs, EK gated on king_rank <= 3)
+  kNone = 0,       // Legacy FS3 (266,772 Group B inputs, HalfKP)
+  kFs4All = 1,     // Legacy FS4 (266,860 Group B inputs, ungated EK, HalfKP)
+  kFs4Gated = 2,   // Legacy FS4G (266,860 Group B inputs, gated EK, HalfKP)
+  kFs5 = 3,        // FS5 (267,000 Group B inputs, HalfKA + gated EK + material/hand-vs-king)
 };
+
+constexpr bool HasHalfKA(EkMode m) { return m == EkMode::kFs5; }
+constexpr bool HasMaterialFeatures(EkMode m) { return m == EkMode::kFs5; }
 
 struct Wdl {
   float win = 0.0f;
@@ -274,6 +289,7 @@ void Init();
 // Identifiers of the compiled mappings, stored in weight-file headers.
 uint32_t FeatureSetId();
 uint32_t ValueFeatureSetId();
+uint32_t ValueFeatureSetIdFS4G();
 uint32_t ValueFeatureSetIdFS4();
 uint32_t ValueFeatureSetIdFS3();
 uint32_t PolicyFeatureSetId();

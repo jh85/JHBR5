@@ -17,6 +17,8 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
   }
   if (h.feature_set_id == FeatureSetId() ||
       h.feature_set_id == ValueFeatureSetId()) {
+    ek_mode_ = EkMode::kFs5;
+  } else if (h.feature_set_id == ValueFeatureSetIdFS4G()) {
     ek_mode_ = EkMode::kFs4Gated;
   } else if (h.feature_set_id == ValueFeatureSetIdFS4()) {
     ek_mode_ = EkMode::kFs4All;
@@ -29,35 +31,46 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
   }
   l1_ = static_cast<int>(h.l1[0]);
   l2_ = static_cast<int>(h.l2);
+  l3_ = static_cast<int>(h.l3);
   qb_ = static_cast<int>(h.qb);
   if (l1_ <= 0 || l1_ % 256 != 0 || h.l1[1] != h.l1[0] || h.l1[2] != h.l1[0] ||
-      l2_ <= 0 || l2_ > kMaxValueL2 || h.l3 != kValueL3 || h.qa != kQA ||
-      h.q_pst != kQPst || qb_ <= 0) {
+      l2_ <= 0 || l2_ > kMaxValueL2 || l3_ <= 0 || l3_ > kMaxValueL3 ||
+      h.qa != kQA || h.q_pst != kQPst || qb_ <= 0) {
     *err = path + ": unsupported value-net dimensions";
     return false;
   }
   const auto L1 = static_cast<uint64_t>(l1_);
   const auto L2 = static_cast<uint64_t>(l2_);
+  const auto L3 = static_cast<uint64_t>(l3_);
   const uint64_t half3 = 3 * L1 / 2;
   const uint64_t S = static_cast<uint64_t>(kValueStacks);
   const uint64_t b_rows = static_cast<uint64_t>(
-      ek_mode_ != EkMode::kNone ? kGroupBInputs : kGroupBInputsFS3);
+      ek_mode_ == EkMode::kFs5
+          ? kGroupBInputs
+          : (ek_mode_ != EkMode::kNone ? kGroupBInputsFS4 : kGroupBInputsFS3));
   a_w = file_.TensorAs<int8_t>("a_w", DType::kI8, {kGroupAInputs, L1}, err);
   a_b = file_.TensorAs<int16_t>("a_b", DType::kI16, {L1}, err);
   b_w = file_.TensorAs<int8_t>("b_w", DType::kI8, {b_rows, L1}, err);
   b_b = file_.TensorAs<int16_t>("b_b", DType::kI16, {L1}, err);
   l2_w = file_.TensorAs<int16_t>("l2_w", DType::kI16, {S, L2, half3}, err);
   l2_b = file_.TensorAs<int16_t>("l2_b", DType::kI16, {S, L2}, err);
-  l3_w = file_.TensorAs<float>("l3_w", DType::kF32, {S, kValueL3, L2}, err);
-  l3_b = file_.TensorAs<float>("l3_b", DType::kF32, {S, kValueL3}, err);
-  l4_w = file_.TensorAs<float>("l4_w", DType::kF32, {S, 3, kValueL3}, err);
+  l3_w = file_.TensorAs<float>("l3_w", DType::kF32, {S, L3, L2}, err);
+  l3_b = file_.TensorAs<float>("l3_b", DType::kF32, {S, L3}, err);
+  l4_w = file_.TensorAs<float>("l4_w", DType::kF32, {S, 3, L3}, err);
   l4_b = file_.TensorAs<float>("l4_b", DType::kF32, {S, 3}, err);
   pst = file_.TensorAs<int16_t>("pst", DType::kI16, {kNumSlots, 3}, err);
+  has_l2_skip_ = false;
+  l2_skip_w = nullptr;
+  if (file_.HasTensor("l2_skip_w")) {
+    l2_skip_w = file_.TensorAs<float>("l2_skip_w", DType::kF32, {S, 3, L2}, err);
+    if (!l2_skip_w) return false;
+    has_l2_skip_ = true;
+  }
   has_mlh_ = false;
   mlh_w = nullptr;
   mlh_b = nullptr;
   if (file_.HasTensor("mlh_w")) {
-    mlh_w = file_.TensorAs<float>("mlh_w", DType::kF32, {S, 1, kValueL3}, err);
+    mlh_w = file_.TensorAs<float>("mlh_w", DType::kF32, {S, 1, L3}, err);
     mlh_b = file_.TensorAs<float>("mlh_b", DType::kF32, {S, 1}, err);
     if (!mlh_w || !mlh_b) return false;
     has_mlh_ = true;
@@ -93,7 +106,7 @@ const int16_t* ValueScratch::RefreshFrame(const ShogiBoard& board, Color p) {
     std::memset(st->hand, 0, sizeof(st->hand));
     st->mirrored = mirror;
   }
-  GroupADiff(board, p, st, &adds_, &subs_);
+  GroupADiff(board, p, st, &adds_, &subs_, HasHalfKA(net_->ek_mode()));
   const size_t stride = static_cast<size_t>(l1_);
   for (int i = 0; i < adds_.n; ++i) simd::Prefetch(net_->a_w + adds_.idx[i] * stride);
   for (int i = 0; i < subs_.n; ++i) simd::Prefetch(net_->a_w + subs_.idx[i] * stride);
@@ -135,11 +148,12 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   const int stack = ValueBucket(board);
   const int n2 = 3 * half;
   const int l2 = net_->l2();
+  const int l3 = net_->l3();
   const int16_t* l2_w = net_->l2_w + static_cast<size_t>(stack) * l2 * n2;
   const int16_t* l2_b = net_->l2_b + static_cast<size_t>(stack) * l2;
-  const float* l3_w = net_->l3_w + static_cast<size_t>(stack) * kValueL3 * l2;
-  const float* l3_b = net_->l3_b + static_cast<size_t>(stack) * kValueL3;
-  const float* l4_w = net_->l4_w + static_cast<size_t>(stack) * 3 * kValueL3;
+  const float* l3_w = net_->l3_w + static_cast<size_t>(stack) * l3 * l2;
+  const float* l3_b = net_->l3_b + static_cast<size_t>(stack) * l3;
+  const float* l4_w = net_->l4_w + static_cast<size_t>(stack) * 3 * l3;
   const float* l4_b = net_->l4_b + static_cast<size_t>(stack) * 3;
 
   const float inv_qa2 = 1.0f / static_cast<float>(kQA * kQA);
@@ -151,8 +165,8 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
     sx[j] = SCReLU(x);
   }
 
-  float sy[kValueL3];
-  for (int j = 0; j < kValueL3; ++j) {
+  float sy[kMaxValueL3];
+  for (int j = 0; j < l3; ++j) {
     float s = l3_b[j];
     const float* w = l3_w + static_cast<size_t>(j) * l2;
     for (int i = 0; i < l2; ++i) s += w[i] * sx[i];
@@ -162,9 +176,18 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   float z[3];
   for (int k = 0; k < 3; ++k) {
     float s = l4_b[k];
-    const float* w = l4_w + static_cast<size_t>(k) * kValueL3;
-    for (int j = 0; j < kValueL3; ++j) s += w[j] * sy[j];
+    const float* w = l4_w + static_cast<size_t>(k) * l3;
+    for (int j = 0; j < l3; ++j) s += w[j] * sy[j];
     z[k] = s;
+  }
+  if (net_->has_l2_skip()) {
+    const float* sw = net_->l2_skip_w + static_cast<size_t>(stack) * 3 * l2;
+    for (int k = 0; k < 3; ++k) {
+      const float* w = sw + static_cast<size_t>(k) * l2;
+      float s = 0.0f;
+      for (int i = 0; i < l2; ++i) s += w[i] * sx[i];
+      z[k] += s;
+    }
   }
 
   // Clamped PST skip covers only absolute board+hand slots [0, kNumSlots).
@@ -188,9 +211,9 @@ Wdl ValueScratch::Evaluate(const ShogiBoard& board) {
   out.draw = e1 * inv;
   out.loss = e2 * inv;
   if (net_->has_mlh()) {
-    const float* mw = net_->mlh_w + static_cast<size_t>(stack) * kValueL3;
+    const float* mw = net_->mlh_w + static_cast<size_t>(stack) * l3;
     float ms = net_->mlh_b[stack];
-    for (int j = 0; j < kValueL3; ++j) ms += mw[j] * sy[j];
+    for (int j = 0; j < l3; ++j) ms += mw[j] * sy[j];
     out.moves_left = std::clamp(ms, 0.0f, 3.0f) * 100.0f;
   }
   return out;

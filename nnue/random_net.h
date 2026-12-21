@@ -10,7 +10,8 @@
 namespace jhbr5::nnue {
 
 bool WriteRandomValueNet(const std::string& path, int l1, uint64_t seed,
-                         std::string* err, int l2 = kValueL2);
+                         std::string* err, int l2 = kValueL2, int l3 = kValueL3,
+                         bool l2_skip = false);
 bool WriteRandomPolicyNet(const std::string& path, int l1, bool see_doubling,
                           uint64_t seed, std::string* err);
 

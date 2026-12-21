@@ -12,6 +12,8 @@ bool PolicyNet::Load(const std::string& path, std::string* err) {
     return false;
   }
   if (h.feature_set_id != FeatureSetId() &&
+      h.feature_set_id != ValueFeatureSetIdFS4G() &&
+      h.feature_set_id != ValueFeatureSetIdFS4() &&
       h.feature_set_id != PolicyFeatureSetId()) {
     *err = path + ": feature set id mismatch";
     return false;

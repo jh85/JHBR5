@@ -1,15 +1,15 @@
 {
   "schema": 1,
-  "updated_utc": "2026-12-20T06:26:06.380055+00:00",
-  "architecture": "JHBR5-FS4G/MB3 (ValueNet: mirrored 45 king buckets, 8 phase stacks, l1=1536, widened MLP head l2=64/l3=64 + Moves-Left Head, 1,132 FS3 king-attack features + 88 FS4G king-rank<=3 gated rule-agnostic entering-king features + bounded BNS root-mate guard + USI EnteringKingRule CSARule27/CSARule24/NoEnteringKing; PolicyNet: FS3 11,441 features l1=4096 + MB3 48,668 drop-zone-enriched SEE buckets)",
+  "updated_utc": "2026-12-21T02:17:20.306553+00:00",
+  "architecture": "JHBR5-FS5/MB3 (ValueNet: HalfKA mirrored 45 king buckets + opponent king in Group A + both kings in Group B, 8 phase stacks, l1=1536, l2=64, l3=96 + L2->L4 residual skip + Moves-Left Head, 1,132 FS3 king-attack features + 88 FS4G king-rank<=3 gated rule-agnostic entering-king features + 140 FS5 material/hand-power/material-vs-king-surplus features + bounded BNS root-mate guard + USI EnteringKingRule CSARule27/CSARule24/NoEnteringKing + OpeningBook MaxPly/MinDepth/EvalLimit; PolicyNet: FS3 11,441 features l1=4096 + MB3 48,668 drop-zone-enriched SEE buckets)",
   "active_best": {
-    "generation": "week_g2",
+    "generation": "fs5_ab_v1",
     "value_net": "nets/value.nn",
-    "value_source": "week_g2",
-    "value_sha256": "d95b9a5d602681ef7052e427b222530f14a38a00a31efd02288af84b1ca17ebc",
+    "value_source": "fs5_ab_v1",
+    "value_sha256": "91b2c2ee11c0c2008d63aa3326d02919319e8b0bb174423be5b63a03ff8668b5",
     "policy_net": "nets/policy.nn",
-    "policy_source": "week_g2",
-    "policy_sha256": "008f39e9d66d0075f9a1ed994ea70808c619862c620615deb934650098522fe7"
+    "policy_source": "fs5_ab_v1",
+    "policy_sha256": "a1ec78838cadf1266c6d19e359b76ea7b5fc09de7c7a8f3c0f7c71e131d0f394"
   },
   "generations": [
     {
@@ -2498,6 +2498,103 @@
         "l": 41,
         "score": 0.34375,
         "elo": -112.3306438302777
+      }
+    },
+    {
+      "id": "fs5_ab_v1",
+      "promoted_utc": "2026-12-21T02:17:20.306553+00:00",
+      "stage": "Promoted FS5 (HalfKA + 140 material/hand-vs-king features + L1=1536/L2=64/L3=96 + L2->L4 skip + MLH, tail-3 SWA @20k steps, qb=1024) + PolicyNet (L1=4096 warm-started from week_g2) trained with 12,000 external Suisho12-light Alpha-Beta DAgger games (~914k 1-ply + 801k 2-ply FukauraOu relabeled). +150.0 Elo vs Suisho12-light 10k, +43.7 Elo (160g) vs week_g2, all-time record 1-ply MAE 0.1196.",
+      "value_net": "nets/fs5_ab_v1/value.nn",
+      "value_sha256": "91b2c2ee11c0c2008d63aa3326d02919319e8b0bb174423be5b63a03ff8668b5",
+      "value_bytes": 574729280,
+      "policy_net": "nets/fs5_ab_v1/policy.nn",
+      "policy_sha256": "a1ec78838cadf1266c6d19e359b76ea7b5fc09de7c7a8f3c0f7c71e131d0f394",
+      "policy_bytes": 146640448,
+      "phase_gate_vs_week_g2": {
+        "suisho_1ply_all": {
+          "ce": 0.6858,
+          "mae": 0.1196,
+          "bias": 0.0083
+        },
+        "suisho_1ply_opening": {
+          "ce": 1.0214,
+          "mae": 0.0747,
+          "bias": 0.0015
+        },
+        "suisho_1ply_middlegame": {
+          "ce": 0.9438,
+          "mae": 0.1441,
+          "bias": 0.0119
+        },
+        "suisho_1ply_endgame": {
+          "ce": 0.4856,
+          "mae": 0.1143,
+          "bias": 0.0077
+        },
+        "suisho_2ply_all": {
+          "ce": 0.6471,
+          "mae": 0.131,
+          "bias": -0.0237
+        },
+        "perturb_1ply_all": {
+          "ce": 0.4629,
+          "mae": 0.1149,
+          "bias": -0.0475
+        },
+        "entering_king_all": {
+          "ce": 0.3341,
+          "mae": 0.0517,
+          "bias": 0.0026
+        },
+        "mlh_all_mae_plies": 21.12,
+        "mlh_end40_mae_plies": 15.15
+      },
+      "heldout_ab_probe_guuki_gikou2": {
+        "week_g2_wr_mae": 0.3714,
+        "fs5_ab_v1_wr_mae": 0.2713,
+        "week_g2_lost_bias": 0.4327,
+        "fs5_ab_v1_lost_bias": 0.3044
+      },
+      "matches": {
+        "vs_suisho12_light_10k_4t_200ms_64g": {
+          "w": 36,
+          "d": 0,
+          "l": 28,
+          "elo": 43.7,
+          "baseline_week_g2_elo": -106.3,
+          "delta_elo": 150.0
+        },
+        "vs_week_g2_4t_200ms_seed42_96g": {
+          "w": 51,
+          "d": 2,
+          "l": 43,
+          "elo": 29.0
+        },
+        "vs_week_g2_4t_200ms_seed100_64g": {
+          "w": 37,
+          "d": 2,
+          "l": 25,
+          "elo": 65.9
+        },
+        "vs_week_g2_4t_200ms_combined_160g": {
+          "w": 88,
+          "d": 4,
+          "l": 68,
+          "elo": 43.7
+        },
+        "vs_fs5_step9k_4t_200ms_64g": {
+          "w": 43,
+          "d": 0,
+          "l": 21,
+          "elo": 124.5
+        },
+        "vs_fukauraou_150n_8t_200ms_64g": {
+          "w": 29,
+          "d": 2,
+          "l": 33,
+          "elo": -21.7,
+          "baseline_week_g2_elo": 32.7
+        }
       }
     }
   ],

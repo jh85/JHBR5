@@ -25,6 +25,52 @@ from data import RecordDataset  # noqa: E402
 from model import ValueNet, value_loss, value_target  # noqa: E402
 
 
+def _filter_ragged(idx, off, keep, n_items):
+    new_idx = idx[keep]
+    counts = torch.zeros(n_items, dtype=torch.long)
+    seg = torch.repeat_interleave(torch.arange(n_items), off[1:] - off[:-1])
+    counts.index_add_(0, seg[keep], torch.ones(int(keep.sum().item()), dtype=torch.long))
+    new_off = torch.zeros(n_items + 1, dtype=torch.long)
+    new_off[1:] = counts.cumsum(0)
+    return new_idx, new_off
+
+
+def _adapt_batch_for_legacy_model(model, b, bg):
+    # Legacy FS3/FS4/FS4G checkpoints (group_b_inputs < 267000) did not include
+    # HalfKA king slots (tid=0: slots [76..156] and [1210..1290]) or FS5 material features.
+    if model.group_b_inputs >= 267000:
+        return
+    n = b["n"]
+    num_slots = 2344
+
+    def non_king_slot_mask(slot_vals):
+        is_k0 = (slot_vals >= 76) & (slot_vals < 76 + 81)
+        is_k1 = (slot_vals >= 76 + 14 * 81) & (slot_vals < 76 + 15 * 81)
+        return ~(is_k0 | is_k1)
+
+    for key_idx, key_off, key_kp in (("a_us_idx", "a_us_off", "a_us_kp"),
+                                     ("a_them_idx", "a_them_off", "a_them_kp")):
+        idx = b[key_idx]
+        keep = non_king_slot_mask(idx % num_slots)
+        ni, no = _filter_ragged(idx, b[key_off], keep, n)
+        bg[key_idx] = ni.cuda(non_blocking=True)
+        bg[key_off] = no.cuda(non_blocking=True)
+        if key_kp in b:
+            bg[key_kp] = b[key_kp][keep].cuda(non_blocking=True)
+
+    b_idx = b["b_idx"]
+    keep_b = (b_idx < model.group_b_inputs) & ((b_idx >= num_slots) | non_king_slot_mask(b_idx))
+    nb, nbo = _filter_ragged(b_idx, b["b_off"], keep_b, n)
+    bg["b_idx"] = nb.cuda(non_blocking=True)
+    bg["b_off"] = nbo.cuda(non_blocking=True)
+
+    bs_idx = b["b_slot_idx"]
+    keep_bs = non_king_slot_mask(bs_idx)
+    nbs, nbso = _filter_ragged(bs_idx, b["b_slot_off"], keep_bs, n)
+    bg["b_slot_idx"] = nbs.cuda(non_blocking=True)
+    bg["b_slot_off"] = nbso.cuda(non_blocking=True)
+
+
 def eval_suite(model, rec_path, wdl_lambda=0.85, by_phase=False, max_pos=50000):
     ds = RecordDataset(
         [rec_path], 8192, 8192, 1, require_dist=False, see=True, loop=False, move_fallback=False
@@ -35,19 +81,7 @@ def eval_suite(model, rec_path, wdl_lambda=0.85, by_phase=False, max_pos=50000):
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
         for b in ds:
             bg = {k: (v.cuda(non_blocking=True) if torch.is_tensor(v) else v) for k, v in b.items()}
-            # Allow evaluating legacy FS3 checkpoints (group_b_inputs=266772) on FS4 batches.
-            if model.group_b_inputs < int(bg["b_idx"].max().item() + 1 if bg["b_idx"].numel() else 0):
-                b_idx = b["b_idx"]
-                b_off = b["b_off"]
-                keep = b_idx < model.group_b_inputs
-                new_idx = b_idx[keep]
-                counts = torch.zeros(b["n"], dtype=torch.long)
-                seg = torch.repeat_interleave(torch.arange(b["n"]), b_off[1:] - b_off[:-1])
-                counts.index_add_(0, seg[keep], torch.ones(int(keep.sum().item()), dtype=torch.long))
-                new_off = torch.zeros(b["n"] + 1, dtype=torch.long)
-                new_off[1:] = counts.cumsum(0)
-                bg["b_idx"] = new_idx.cuda(non_blocking=True)
-                bg["b_off"] = new_off.cuda(non_blocking=True)
+            _adapt_batch_for_legacy_model(model, b, bg)
             n = bg["n"]
             if seen + n > max_pos:
                 break
@@ -108,6 +142,7 @@ def eval_mlh(model, rec_path, max_pos=50000):
             if n_tot >= max_pos:
                 break
             bg = {k: (v.cuda(non_blocking=True) if torch.is_tensor(v) else v) for k, v in b.items()}
+            _adapt_batch_for_legacy_model(model, b, bg)
             _, pred_mlh = model.forward_with_mlh(bg)
             pl = bg["plies_left"]
             mask = pl > 0
@@ -131,9 +166,12 @@ def eval_ckpt(ckpt_path, data_dir, wdl_lambda):
     ck = torch.load(ckpt_path, map_location="cpu")
     b_rows = ck["state_dict"]["b.emb.weight"].shape[0]
     l2 = ck.get("l2", ck["state_dict"]["l2_shared.weight"].shape[0])
+    l3 = ck.get("l3", ck["state_dict"]["l3_shared.weight"].shape[0])
     use_mlh = ck.get("use_mlh", "mlh_shared.weight" in ck["state_dict"])
+    use_l2_skip = ck.get("use_l2_skip", "l2_skip_shared.weight" in ck["state_dict"])
     m = ValueNet(ck["l1"], factorise=ck.get("factorise", True),
-                 use_mlh=use_mlh, group_b_inputs=b_rows, l2=l2).cuda().eval()
+                 use_mlh=use_mlh, group_b_inputs=b_rows, l2=l2, l3=l3,
+                 use_l2_skip=use_l2_skip).cuda().eval()
     m.load_state_dict(ck["state_dict"])
     res = {}
     res["suisho_1ply"] = eval_suite(

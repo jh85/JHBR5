@@ -19,31 +19,36 @@ class ValueNet {
 
   int l1() const { return l1_; }
   int l2() const { return l2_; }
+  int l3() const { return l3_; }
   int qb() const { return qb_; }
   EkMode ek_mode() const { return ek_mode_; }
   bool has_ek_features() const { return ek_mode_ != EkMode::kNone; }
+  bool has_l2_skip() const { return has_l2_skip_; }
   bool has_mlh() const { return has_mlh_; }
 
-  const int8_t* a_w = nullptr;    // [kGroupAInputs][l1]
-  const int16_t* a_b = nullptr;   // [l1]
-  const int8_t* b_w = nullptr;    // [kGroupBInputs or kGroupBInputsFS3][l1]
-  const int16_t* b_b = nullptr;   // [l1]
-  const int16_t* l2_w = nullptr;  // [kValueStacks][l2][3 * l1 / 2]
-  const int16_t* l2_b = nullptr;  // [kValueStacks][l2]
-  const float* l3_w = nullptr;    // [kValueStacks][kValueL3][l2]
-  const float* l3_b = nullptr;    // [kValueStacks][kValueL3]
-  const float* l4_w = nullptr;    // [kValueStacks][3][kValueL3]
-  const float* l4_b = nullptr;    // [kValueStacks][3]
-  const float* mlh_w = nullptr;   // optional [kValueStacks][1][kValueL3]
-  const float* mlh_b = nullptr;   // optional [kValueStacks][1]
-  const int16_t* pst = nullptr;   // [kNumSlots][3]
+  const int8_t* a_w = nullptr;      // [kGroupAInputs][l1]
+  const int16_t* a_b = nullptr;     // [l1]
+  const int8_t* b_w = nullptr;      // [kGroupBInputs / FS4 / FS3][l1]
+  const int16_t* b_b = nullptr;     // [l1]
+  const int16_t* l2_w = nullptr;    // [kValueStacks][l2][3 * l1 / 2]
+  const int16_t* l2_b = nullptr;    // [kValueStacks][l2]
+  const float* l3_w = nullptr;      // [kValueStacks][l3][l2]
+  const float* l3_b = nullptr;      // [kValueStacks][l3]
+  const float* l4_w = nullptr;      // [kValueStacks][3][l3]
+  const float* l4_b = nullptr;      // [kValueStacks][3]
+  const float* l2_skip_w = nullptr; // optional [kValueStacks][3][l2]
+  const float* mlh_w = nullptr;     // optional [kValueStacks][1][l3]
+  const float* mlh_b = nullptr;     // optional [kValueStacks][1]
+  const int16_t* pst = nullptr;     // [kNumSlots][3]
 
  private:
   NetFile file_;
   int l1_ = 0;
   int l2_ = 0;
+  int l3_ = 0;
   int qb_ = 0;
-  EkMode ek_mode_ = EkMode::kFs4Gated;
+  EkMode ek_mode_ = EkMode::kFs5;
+  bool has_l2_skip_ = false;
   bool has_mlh_ = false;
 };
 

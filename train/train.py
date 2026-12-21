@@ -29,6 +29,8 @@ def parse_args():
     ap.add_argument("--shards", nargs="+", required=True, help="shard files, globs or directories")
     ap.add_argument("--l1", type=int, default=None, help="value: 1024, policy: 4096")
     ap.add_argument("--l2", type=int, default=None, help="value: L2 hidden size (default 32, max 128)")
+    ap.add_argument("--l3", type=int, default=None, help="value: L3 hidden size (default 64, max 128)")
+    ap.add_argument("--use-l2-skip", action="store_true", help="value: enable L2->L4 residual skip connection")
     ap.add_argument("--batch-size", type=int, default=16384)
     ap.add_argument("--steps", type=int, default=100000)
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -128,9 +130,11 @@ def main():
     see = not args.no_see
     l1 = args.l1 or (1024 if args.net == "value" else 4096)
     l2 = args.l2 or jhbr5.VALUE_L2
+    l3 = args.l3 or jhbr5.VALUE_L3
 
     if args.net == "value":
-        model = ValueNet(l1, factorise=not args.no_factoriser, use_mlh=args.use_mlh, l2=l2)
+        model = ValueNet(l1, factorise=not args.no_factoriser, use_mlh=args.use_mlh,
+                         l2=l2, l3=l3, use_l2_skip=args.use_l2_skip)
     else:
         model = PolicyNet(l1, see=see, factorise=not args.no_factoriser)
     model.to(device)
@@ -149,11 +153,15 @@ def main():
                        move_fallback=(args.net == "policy" and args.policy_target == "auto"))
     loader = DataLoader(ds, batch_size=None, num_workers=args.workers, pin_memory=device.type == "cuda",
                         persistent_workers=args.workers > 0)
-    print(f"{args.net} net l1={l1} l2={l2 if args.net == 'value' else 0} params={sum(p.numel() for p in model.parameters())/1e6:.1f}M "
+    print(f"{args.net} net l1={l1} l2={l2 if args.net == 'value' else 0} l3={l3 if args.net == 'value' else 0} "
+          f"l2_skip={bool(args.use_l2_skip and args.net == 'value')} "
+          f"params={sum(p.numel() for p in model.parameters())/1e6:.1f}M "
           f"device={device} bf16={use_amp} shards={len(ds.paths)} feature_set_id={jhbr5.feature_set_id()}")
 
     def save(tag):
         ck = {"net": args.net, "l1": l1, "l2": l2 if args.net == "value" else 0,
+              "l3": l3 if args.net == "value" else 0,
+              "use_l2_skip": bool(args.use_l2_skip and args.net == "value"),
               "see": see, "factorise": not args.no_factoriser,
               "use_mlh": bool(args.use_mlh and args.net == "value"),
               "state_dict": model.state_dict(), "optimizer": opt.state_dict(), "step": step,

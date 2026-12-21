@@ -23,6 +23,7 @@ def _q(t, scale, dtype, lo, hi):
 def quantize_value(model, qb):
     l1 = model.l1
     l2 = getattr(model, "l2", jhbr5.VALUE_L2)
+    l3 = getattr(model, "l3", jhbr5.VALUE_L3)
     S = model.num_stacks
     a_w = model.folded_a_weight()
     l2_w, l2_b = model.folded_l2()
@@ -35,15 +36,18 @@ def quantize_value(model, qb):
         "b_b": _q(model.b.bias, QA, np.int16, -32767, 32767),
         "l2_w": _q(l2_w, qb, np.int16, -32767, 32767).reshape(S, l2, 3 * l1 // 2),
         "l2_b": _q(l2_b, qb, np.int16, -32767, 32767).reshape(S, l2),
-        "l3_w": l3_w.cpu().numpy().astype(np.float32).reshape(S, jhbr5.VALUE_L3, l2),
-        "l3_b": l3_b.cpu().numpy().astype(np.float32).reshape(S, jhbr5.VALUE_L3),
-        "l4_w": l4_w.cpu().numpy().astype(np.float32).reshape(S, 3, jhbr5.VALUE_L3),
+        "l3_w": l3_w.cpu().numpy().astype(np.float32).reshape(S, l3, l2),
+        "l3_b": l3_b.cpu().numpy().astype(np.float32).reshape(S, l3),
+        "l4_w": l4_w.cpu().numpy().astype(np.float32).reshape(S, 3, l3),
         "l4_b": l4_b.cpu().numpy().astype(np.float32).reshape(S, 3),
         "pst": _q(model.pst.weight, Q_PST, np.int16, -32767, 32767),
     }
+    if getattr(model, "use_l2_skip", False):
+        l2_skip_w = model.folded_l2_skip()
+        out["l2_skip_w"] = l2_skip_w.cpu().numpy().astype(np.float32).reshape(S, 3, l2)
     if getattr(model, "use_mlh", False):
         mlh_w, mlh_b = model.folded_mlh()
-        out["mlh_w"] = mlh_w.cpu().numpy().astype(np.float32).reshape(S, 1, jhbr5.VALUE_L3)
+        out["mlh_w"] = mlh_w.cpu().numpy().astype(np.float32).reshape(S, 1, l3)
         out["mlh_b"] = mlh_b.cpu().numpy().astype(np.float32).reshape(S, 1)
     return out
 
@@ -83,8 +87,11 @@ def value_forward_q(t, qb, a_us, a_them, b_idx, b_slot_idx, v_bucket):
                           _pairwise(_acc(t["b_w"], t["b_b"], b_idx), 0)]).astype(np.int64)
     s = t["l2_w"][v_bucket].astype(np.int64) @ act  # [16]
     x = ((s.astype(np.float32) / np.float32(QA * QA)) + t["l2_b"][v_bucket].astype(np.float32)) / np.float32(qb)
-    y = t["l3_w"][v_bucket] @ _screlu(x).astype(np.float32) + t["l3_b"][v_bucket]
+    sx = _screlu(x).astype(np.float32)
+    y = t["l3_w"][v_bucket] @ sx + t["l3_b"][v_bucket]
     z = t["l4_w"][v_bucket] @ _screlu(y).astype(np.float32) + t["l4_b"][v_bucket]
+    if "l2_skip_w" in t:
+        z = z + t["l2_skip_w"][v_bucket] @ sx
     z = z + t["pst"][b_slot_idx].astype(np.int32).sum(axis=0).astype(np.float32) / np.float32(Q_PST)
     e = np.exp(z - z.max())
     return (e / e.sum()).astype(np.float32), s
