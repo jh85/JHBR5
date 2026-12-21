@@ -21,23 +21,39 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 
 # ---- Instruction set ----
 # JHBR5 selects the SIMD level explicitly (no -march=native) so that binaries
-# for the AVX2 development machine and the AVX-512 target are reproducible.
+# for x86 (AVX2 / AVX-512) and ARM64 (NEON) targets are reproducible.
 # The NNUE kernels (nnue/simd*.h) follow the same option; `scalar` keeps the
-# reference kernels only (SSE4.2 is still assumed for the bitboard code).
-set(JHBR5_ISA "avx2" CACHE STRING "SIMD level: scalar, avx2 or avx512")
-set_property(CACHE JHBR5_ISA PROPERTY STRINGS scalar avx2 avx512)
+# reference kernels only (SSE4.2 is enabled on x86_64 for bitboard code).
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _jhbr5_proc)
+if(_jhbr5_proc MATCHES "^(aarch64|arm64)$")
+  set(_jhbr5_default_isa "neon")
+elseif(_jhbr5_proc MATCHES "^(x86_64|amd64)$")
+  set(_jhbr5_default_isa "avx2")
+else()
+  set(_jhbr5_default_isa "scalar")
+endif()
+set(JHBR5_ISA "${_jhbr5_default_isa}" CACHE STRING "SIMD level: scalar, avx2, avx512 or neon")
+set_property(CACHE JHBR5_ISA PROPERTY STRINGS scalar avx2 avx512 neon)
 if(JHBR5_ISA STREQUAL "avx2")
-  add_compile_options(-msse4.2 -mpopcnt -mavx2 -mfma -mbmi -mbmi2)
+  if(NOT MSVC)
+    add_compile_options(-msse4.2 -mpopcnt -mavx2 -mfma -mbmi -mbmi2)
+  endif()
   add_compile_definitions(JHBR5_SIMD_AVX2)
 elseif(JHBR5_ISA STREQUAL "avx512")
-  add_compile_options(-msse4.2 -mpopcnt -mavx2 -mfma -mbmi -mbmi2
-    -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni)
+  if(NOT MSVC)
+    add_compile_options(-msse4.2 -mpopcnt -mavx2 -mfma -mbmi -mbmi2
+      -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni)
+  endif()
   add_compile_definitions(JHBR5_SIMD_AVX512)
+elseif(JHBR5_ISA STREQUAL "neon")
+  add_compile_definitions(JHBR5_SIMD_NEON)
 elseif(JHBR5_ISA STREQUAL "scalar")
-  add_compile_options(-msse4.2 -mpopcnt)
+  if(_jhbr5_proc MATCHES "^(x86_64|amd64)$" AND NOT MSVC)
+    add_compile_options(-msse4.2 -mpopcnt)
+  endif()
   add_compile_definitions(JHBR5_SIMD_SCALAR)
 else()
-  message(FATAL_ERROR "JHBR5_ISA must be scalar, avx2 or avx512 (got ${JHBR5_ISA})")
+  message(FATAL_ERROR "JHBR5_ISA must be scalar, avx2, avx512 or neon (got ${JHBR5_ISA})")
 endif()
 message(STATUS "JHBR5_ISA: ${JHBR5_ISA}")
 

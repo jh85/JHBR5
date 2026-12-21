@@ -9,8 +9,9 @@
 // 32 (i16) so that no tail handling is needed; `stride` is the row length of a
 // weight matrix in elements. All pointers must be 64-byte aligned.
 //
-// ISA selection: CMake option JHBR5_ISA=scalar|avx2|avx512 defines exactly one
-// of JHBR5_SIMD_SCALAR / JHBR5_SIMD_AVX2 / JHBR5_SIMD_AVX512.
+// ISA selection: CMake option JHBR5_ISA=scalar|avx2|avx512|neon defines
+// exactly one of JHBR5_SIMD_SCALAR / JHBR5_SIMD_AVX2 / JHBR5_SIMD_AVX512 /
+// JHBR5_SIMD_NEON.
 
 #pragma once
 
@@ -25,6 +26,9 @@
 #elif defined(JHBR5_SIMD_AVX512)
 #include "nnue/simd_avx512.h"
 #define JHBR5_SIMD_NS avx512
+#elif defined(JHBR5_SIMD_NEON)
+#include "nnue/simd_neon.h"
+#define JHBR5_SIMD_NS neon
 #else
 #define JHBR5_SIMD_NS scalar
 #endif
@@ -39,6 +43,8 @@ inline const char* BackendName() {
   return "avx2";
 #elif defined(JHBR5_SIMD_AVX512)
   return "avx512";
+#elif defined(JHBR5_SIMD_NEON)
+  return "neon";
 #else
   return "scalar";
 #endif
