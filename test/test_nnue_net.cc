@@ -218,6 +218,35 @@ int main(int argc, char** argv) {
       }
     }
 
+    // 5b2. PolicyBatch == single Policy bit-exact across batch sizes 1, 5, 16, 32.
+    {
+      std::vector<MoveList> all_moves(boards.size());
+      std::vector<std::vector<float>> ref_pol(boards.size());
+      nnue::Evaluator ev(nets6);
+      for (size_t i = 0; i < boards.size(); ++i) {
+        all_moves[i] = const_cast<ShogiBoard&>(boards[i]).GenerateLegalMoves();
+        ref_pol[i].resize(all_moves[i].size());
+        ev.Policy(boards[i], all_moves[i], ref_pol[i].data());
+      }
+      for (int bsz : {1, 5, 16, 32}) {
+        const int n = std::min(bsz, static_cast<int>(boards.size()));
+        std::vector<std::vector<float>> out_pol(n);
+        std::vector<float*> ptrs(n);
+        for (int i = 0; i < n; ++i) {
+          out_pol[i].resize(all_moves[i].size());
+          ptrs[i] = out_pol[i].data();
+        }
+        ev.PolicyBatch(boards.data(), all_moves.data(), n, ptrs.data());
+        for (int i = 0; i < n; ++i) {
+          if (!all_moves[i].empty() &&
+              std::memcmp(out_pol[i].data(), ref_pol[i].data(),
+                          all_moves[i].size() * sizeof(float)) != 0) {
+            Fail("mb4 PolicyBatch == Policy", boards[i].ToSfen());
+          }
+        }
+      }
+    }
+
     // 5c. Finny cache along random walks == fresh evaluation for FS6.
     {
       nnue::Evaluator cached(nets6);

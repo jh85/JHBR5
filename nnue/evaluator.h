@@ -38,6 +38,10 @@ class Evaluator {
   void Policy(const ShogiBoard& board, const MoveList& moves, float* logits) {
     policy_.Logits(board, moves, logits);
   }
+  void PolicyBatch(const ShogiBoard* boards, const MoveList* move_lists,
+                   int count, float* const* logits_out) {
+    policy_.LogitsBatch(boards, move_lists, count, logits_out);
+  }
 
   void Reset() { value_.Reset(); }
 

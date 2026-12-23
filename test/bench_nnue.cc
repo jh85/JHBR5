@@ -145,26 +145,46 @@ int main(int argc, char** argv) {
                 static_cast<double>(ev.value().rows_a()) / evals,
                 static_cast<double>(ev.value().rows_b()) / evals, walk, batch, dummy);
   }
-  // Policy: expansions (movegen + hidden + one logit per legal move).
+  // Policy: expansions (single or batched).
   {
     uint64_t exps = 0, moves_total = 0;
     double dummy = 0;
+    std::vector<ShogiBoard> pboards;
+    std::vector<MoveList> pmoves;
+    std::vector<float> plogits(static_cast<size_t>(std::max(batch, 1)) * lczero::kMaxLegalMoves);
+    std::vector<float*> pptrs(static_cast<size_t>(std::max(batch, 1)));
+    for (int k = 0; k < std::max(batch, 1); ++k) {
+      pptrs[k] = plogits.data() + static_cast<size_t>(k) * lczero::kMaxLegalMoves;
+    }
     const auto t0 = Clock::now();
     while (Secs(t0, Clock::now()) < secs) {
       ShogiBoard b = boards[rng.Next() % boards.size()];
       for (int ply = 0; ply <= walk; ++ply) {
         MoveList moves = b.GenerateLegalMoves();
         if (moves.empty()) break;
-        ev.Policy(b, moves, logits.data());
-        dummy += logits[0];
-        ++exps;
-        moves_total += moves.size();
+        if (batch <= 1) {
+          ev.Policy(b, moves, logits.data());
+          dummy += logits[0];
+          ++exps;
+          moves_total += moves.size();
+        } else {
+          pboards.push_back(b);
+          pmoves.push_back(moves);
+          moves_total += moves.size();
+          if (static_cast<int>(pboards.size()) == batch) {
+            ev.PolicyBatch(pboards.data(), pmoves.data(), batch, pptrs.data());
+            for (int k = 0; k < batch; ++k) dummy += pptrs[k][0];
+            exps += static_cast<uint64_t>(batch);
+            pboards.clear();
+            pmoves.clear();
+          }
+        }
         b.DoMove(moves[static_cast<int>(rng.Next() % moves.size())]);
       }
     }
     const double dt = Secs(t0, Clock::now());
-    std::printf("policy: %.0f expansions/s (%.2f us/expansion, %.1f legal moves avg) [%g]\n",
-                exps / dt, 1e6 * dt / exps, static_cast<double>(moves_total) / exps, dummy);
+    std::printf("policy: %.0f expansions/s (%.2f us/expansion, %.1f legal moves avg, batch=%d) [%g]\n",
+                exps / dt, 1e6 * dt / exps, static_cast<double>(moves_total) / exps, batch, dummy);
   }
   return 0;
 }

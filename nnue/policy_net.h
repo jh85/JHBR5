@@ -43,6 +43,12 @@ class PolicyNet {
 
   const int8_t* h1_w_packed() const { return h1_w_packed_.data(); }
   const int8_t* h2_w_packed() const { return h2_w_packed_.data(); }
+  const int8_t* h1_w_sparse() const {
+    return h1_w_sparse_.size() ? h1_w_sparse_.data() : nullptr;
+  }
+  const int8_t* h2_w_sparse() const {
+    return h2_w_sparse_.size() ? h2_w_sparse_.data() : nullptr;
+  }
 
  private:
   NetFile file_;
@@ -54,6 +60,8 @@ class PolicyNet {
   bool see_ = false;
   AlignedBuffer<int8_t> h1_w_packed_;
   AlignedBuffer<int8_t> h2_w_packed_;
+  AlignedBuffer<int8_t> h1_w_sparse_;
+  AlignedBuffer<int8_t> h2_w_sparse_;
 };
 
 class PolicyScratch {
@@ -67,6 +75,9 @@ class PolicyScratch {
 
   // Convenience: hidden + one logit per move.
   void Logits(const ShogiBoard& board, const MoveList& moves, float* logits);
+  // Batched logits across `count` boards (uses 512-bit SME GemmI8I8 for MB4 trunk).
+  void LogitsBatch(const ShogiBoard* boards, const MoveList* move_lists,
+                   int count, float* const* logits_out);
 
   uint64_t expansions() const { return expansions_; }
   uint64_t rows() const { return rows_; }
@@ -82,6 +93,10 @@ class PolicyScratch {
   AlignedBuffer<int8_t> h1_i8_;       // [h1]
   AlignedBuffer<int8_t> h2_i8_;       // [h2]
   AlignedBuffer<int32_t> acc_i32_;    // [max(h1, h2)]
+  AlignedBuffer<int8_t> batch_act_i8_;    // [kMaxEvalBatch][l1 / 2]
+  AlignedBuffer<int8_t> batch_h1_i8_;     // [kMaxEvalBatch][h1]
+  AlignedBuffer<int8_t> batch_h2_i8_;     // [kMaxEvalBatch][h2]
+  AlignedBuffer<int32_t> batch_acc_i32_;  // [kMaxEvalBatch][max(h1, h2)]
   float feat_scores_[kPolicyMoveFeats]{};
   FeatureList<kMaxActivePolicy> feats_;
   MoveBucketContext mb_ctx_{};

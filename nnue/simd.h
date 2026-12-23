@@ -172,24 +172,45 @@ inline void PackGemmWeights(const int8_t* W, int N, int K, int8_t* packed) {
   JHBR5_GEMM_NS::PackGemmWeights(W, N, K, packed);
 }
 
+inline size_t SparseMatVecBytes(int N, int K) {
+#if defined(JHBR5_SIMD_NEON)
+  return static_cast<size_t>(N) * static_cast<size_t>(K);
+#else
+  (void)N;
+  (void)K;
+  return 0;
+#endif
+}
+
+inline void PackSparseMatVecWeights(const int8_t* W, int N, int K,
+                                    int8_t* dst) {
+#if defined(JHBR5_SIMD_NEON)
+  neon::PackSparseU8Weights(W, N, K, dst);
+#else
+  (void)W;
+  (void)N;
+  (void)K;
+  (void)dst;
+#endif
+}
+
 inline void GemmI8I8(const int8_t* A, const int8_t* W_raw,
-                     const int8_t* W_packed, int32_t* C, int B, int N, int K) {
+                     const int8_t* W_packed, int32_t* C, int B, int N, int K,
+                     const int8_t* W_sparse = nullptr) {
   if (force_scalar) return scalar::GemmI8I8(A, W_raw, C, B, N, K);
 #if defined(JHBR5_SIMD_NEON)
-  // Single-vector matvec (e.g. PolicyNet trunk or 1-leaf tail): private
-  // per-core NEON SDOT beats cluster-shared 16-row SME SMOPA and avoids
-  // packing overhead on neon-i8mm.
+  // Single-vector matvec (B=1): use byte-level NNZ-sparse NEON when packed
+  // sparse weights are provided (requires A[k] in [0, 127]), else 8-row dense.
   if (B == 1) {
-    for (int n = 0; n < N; n += 4) {
-      neon::DotI8I8x4(A,
-                      W_raw + static_cast<size_t>(n + 0) * K,
-                      W_raw + static_cast<size_t>(n + 1) * K,
-                      W_raw + static_cast<size_t>(n + 2) * K,
-                      W_raw + static_cast<size_t>(n + 3) * K,
-                      K, C + n);
+    if (W_sparse != nullptr) {
+      neon::MatVecSparseU8(A, W_sparse, C, N, K);
+      return;
     }
+    neon::MatVecI8I8(A, W_raw, C, N, K);
     return;
   }
+#else
+  (void)W_sparse;
 #endif
   JHBR5_GEMM_NS::GemmI8I8(A, W_packed, C, B, N, K);
 }

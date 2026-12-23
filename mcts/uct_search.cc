@@ -25,13 +25,7 @@ using lczero::WHITE;
 
 namespace {
 
-constexpr uint64_t kMutexNum = 65536;
-std::array<std::mutex, kMutexNum> g_position_mutexes;
 std::mutex g_root_expand_mutex;
-
-std::mutex& GetPositionMutex(const ShogiBoard* board) {
-  return g_position_mutexes[board->Hash() & (kMutexNum - 1)];
-}
 
 void AddVirtualLoss(child_node_t* child, uct_node_t* current) {
   current->move_count.fetch_add(kVirtualLoss, std::memory_order_acq_rel);
@@ -137,13 +131,29 @@ struct visitor_t {
   visitor_t() { trajectories.reserve(128); }
 };
 
-enum class PlayoutStatus { kTerminal, kEvaluated, kDiscarded, kPendingEval };
+enum class PlayoutStatus {
+  kTerminal,
+  kEvaluated,
+  kDiscarded,
+  kPendingEval,
+  kPendingExpand,
+};
 
 struct PendingLeaf {
   visitor_t visitor;
   ShogiBoard board;
+  uct_node_t* node = nullptr;
   child_node_t* parent_edge = nullptr;
   uint64_t key = 0;
+};
+
+struct PendingExpand {
+  visitor_t visitor;
+  ShogiBoard board;
+  uct_node_t* node = nullptr;
+  child_node_t* parent_edge = nullptr;
+  MoveList moves;
+  int depth = 1;
 };
 
 class UCTSearcher {
@@ -163,12 +173,16 @@ class UCTSearcher {
   void ComputePriors(const ShogiBoard& board, uct_node_t* node,
                      const MoveList& moves, const child_node_t* parent_edge,
                      int depth);
+  void ApplyPriors(const ShogiBoard& board, uct_node_t* node,
+                   const MoveList& moves, const child_node_t* parent_edge,
+                   int depth, float* logits);
 
  private:
   void ParallelUctSearch();
   PlayoutStatus UctSearch(ShogiBoard* board, child_node_t* parent,
                           uct_node_t* current, visitor_t& visitor, int depth,
-                          PendingLeaf* pending = nullptr);
+                          PendingLeaf* pending = nullptr,
+                          PendingExpand* pending_expand = nullptr);
   unsigned SelectMaxUcbChild(child_node_t* parent, uct_node_t* current);
   float PostprocessLeafValue(const ShogiBoard& board, float raw_q,
                              float mlh_slot, float* raw_q_out) const;
@@ -584,11 +598,19 @@ float UCTSearcher::EvaluateLeaf(const ShogiBoard& board, float* raw_q_out) {
 void UCTSearcher::ComputePriors(const ShogiBoard& board, uct_node_t* node,
                                 const MoveList& moves,
                                 const child_node_t* parent_edge, int depth) {
+  if (moves.empty()) return;
+  float* logits = logits_.data();
+  evaluator_.Policy(board, moves, logits);
+  ApplyPriors(board, node, moves, parent_edge, depth, logits);
+}
+
+void UCTSearcher::ApplyPriors(const ShogiBoard& board, uct_node_t* node,
+                              const MoveList& moves,
+                              const child_node_t* parent_edge, int depth,
+                              float* logits) {
   const auto& cfg = owner_->config_;
   const int n = moves.size();
   if (n == 0) return;
-  float* logits = logits_.data();
-  evaluator_.Policy(board, moves, logits);
 
   if (cfg.use_butterfly) {
     const Color stm = board.side_to_move();
@@ -640,7 +662,8 @@ void UCTSearcher::ComputePriors(const ShogiBoard& board, uct_node_t* node,
 
 PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
                                      uct_node_t* current, visitor_t& visitor,
-                                     int depth, PendingLeaf* pending) {
+                                     int depth, PendingLeaf* pending,
+                                     PendingExpand* pending_expand) {
   const auto& cfg = owner_->config_;
   const float parent_draw_value = DrawValue(cfg, ~board->side_to_move());
 
@@ -679,10 +702,10 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
 
   // First visit: terminal detection and value evaluation.
   if (!current->IsEvaled()) {
-    std::lock_guard<std::mutex> lk(GetPositionMutex(board));
-    if (!current->IsEvaled()) {
+    if (current->TryClaimEval()) {
       if (cfg.leaf_mate_depth > 0 &&
           jhbr2::shallow_mate::HasMateWithin(*board, cfg.leaf_mate_depth)) {
+        current->SetEvaled();
         visitor.terminal_value = ResolveTerminalEdge(parent, EdgeOutcome::kLoss);
         return PlayoutStatus::kTerminal;
       }
@@ -706,6 +729,7 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
               raw_q >= cfg.winning_leaf_mate_q &&
               jhbr2::shallow_mate::HasMateWithin(*board,
                                                  cfg.winning_leaf_mate_depth)) {
+            current->SetEvaled();
             visitor.terminal_value =
                 ResolveTerminalEdge(parent, EdgeOutcome::kLoss);
             return PlayoutStatus::kTerminal;
@@ -714,9 +738,9 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
           return PlayoutStatus::kEvaluated;
         }
         pending->board = *board;
+        pending->node = current;
         pending->parent_edge = parent;
         pending->key = key;
-        current->SetEvaled();
         return PlayoutStatus::kPendingEval;
       }
       float raw_q = 0.5f;
@@ -725,28 +749,39 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
           raw_q >= cfg.winning_leaf_mate_q &&
           jhbr2::shallow_mate::HasMateWithin(*board,
                                              cfg.winning_leaf_mate_depth)) {
+        current->SetEvaled();
         visitor.terminal_value = ResolveTerminalEdge(parent, EdgeOutcome::kLoss);
         return PlayoutStatus::kTerminal;
       }
       current->SetEvaled();
       return PlayoutStatus::kEvaluated;
+    } else if (!current->IsEvaled()) {
+      return PlayoutStatus::kDiscarded;
     }
   }
 
   // Second visit: move generation and policy priors, then keep descending.
   if (!current->IsExpanded()) {
-    std::lock_guard<std::mutex> lk(GetPositionMutex(board));
-    if (!current->IsExpanded()) {
+    if (current->TryClaimExpand()) {
       MoveList moves = board->GenerateLegalMoves();
       if (moves.empty()) {
         current->child_num = 0;
         current->SetExpanded();
+      } else if (pending_expand) {
+        pending_expand->board = *board;
+        pending_expand->node = current;
+        pending_expand->parent_edge = parent;
+        pending_expand->moves = std::move(moves);
+        pending_expand->depth = depth;
+        return PlayoutStatus::kPendingExpand;
       } else {
         current->ExpandNode(moves);
         ComputePriors(*board, current, moves, parent, depth);
         current->SetExpanded();
         ++local_expansions_;
       }
+    } else if (!current->IsExpanded()) {
+      return PlayoutStatus::kDiscarded;
     }
   }
 
@@ -796,8 +831,8 @@ PlayoutStatus UCTSearcher::UctSearch(ShogiBoard* board, child_node_t* parent,
 
   const Move next_move = edge->move;
   const auto undo = board->DoMove(next_move);
-  const PlayoutStatus status =
-      UctSearch(board, edge, next_node, visitor, depth + 1, pending);
+  const PlayoutStatus status = UctSearch(board, edge, next_node, visitor,
+                                         depth + 1, pending, pending_expand);
   board->UndoMove(next_move, undo);
   return status;
 }
@@ -904,34 +939,82 @@ void UCTSearcher::ParallelUctSearch() {
     }
   } else {
     const auto& cfg = owner_->config_;
+    const bool use_batched_policy = owner_->nets_->policy.is_deep_trunk();
     std::vector<PendingLeaf> batch(static_cast<size_t>(eval_batch_size));
     std::vector<ShogiBoard> batch_boards(static_cast<size_t>(eval_batch_size));
     std::vector<jhbr5::nnue::Wdl> batch_wdls(static_cast<size_t>(eval_batch_size));
+    std::vector<PendingExpand> exp_batch(
+        use_batched_policy ? static_cast<size_t>(eval_batch_size) : 0);
+    std::vector<ShogiBoard> exp_boards(
+        use_batched_policy ? static_cast<size_t>(eval_batch_size) : 0);
+    std::vector<MoveList> exp_moves(
+        use_batched_policy ? static_cast<size_t>(eval_batch_size) : 0);
+    std::vector<float> exp_logits_buf(
+        use_batched_policy
+            ? static_cast<size_t>(eval_batch_size) * lczero::kMaxLegalMoves
+            : 0);
+    std::vector<float*> exp_logits_ptrs(
+        use_batched_policy ? static_cast<size_t>(eval_batch_size) : 0);
+    for (int i = 0; use_batched_policy && i < eval_batch_size; ++i) {
+      exp_logits_ptrs[static_cast<size_t>(i)] =
+          exp_logits_buf.data() + static_cast<size_t>(i) * lczero::kMaxLegalMoves;
+    }
+
     const int max_attempts = eval_batch_size * 4;
     bool fatal_stop = false;
 
+    auto abort_pending = [&](int eval_n, int exp_n) {
+      for (int k = 0; k < eval_n; ++k) {
+        if (batch[static_cast<size_t>(k)].node) {
+          batch[static_cast<size_t>(k)].node->AbortEval();
+        }
+        unwind(batch[static_cast<size_t>(k)].visitor.trajectories);
+      }
+      for (int k = 0; k < exp_n; ++k) {
+        exp_batch[static_cast<size_t>(k)].node->AbortExpand();
+        unwind(exp_batch[static_cast<size_t>(k)].visitor.trajectories);
+      }
+    };
+
     while (!fatal_stop && owner_->IsSearchActive()) {
+      // Dynamic batch ramp-up: keep early root skeleton clean (low virtual loss)
+      // and scale up to full eval_batch_size once the tree has >= 16*B visits.
+      const int root_visits = root->move_count.load(std::memory_order_relaxed);
+      const int eff_batch = std::clamp(root_visits / 16, 1, eval_batch_size);
       int batch_n = 0;
+      int exp_n = 0;
+      int discards = 0;
       for (int attempt = 0;
-           attempt < max_attempts && batch_n < eval_batch_size &&
+           attempt < max_attempts && (batch_n + exp_n) < eff_batch &&
            owner_->IsSearchActive();
            ++attempt) {
         PendingLeaf& slot = batch[static_cast<size_t>(batch_n)];
         slot.visitor.trajectories.clear();
         slot.visitor.value_win = 0.5f;
         slot.visitor.terminal_value = 0.5f;
+        slot.node = nullptr;
         slot.parent_edge = nullptr;
         slot.key = 0;
+        PendingExpand* exp_slot =
+            use_batched_policy ? &exp_batch[static_cast<size_t>(exp_n)] : nullptr;
 
         const PlayoutStatus status =
-            UctSearch(&board, nullptr, root, slot.visitor, 1, &slot);
+            UctSearch(&board, nullptr, root, slot.visitor, 1, &slot, exp_slot);
         if (status == PlayoutStatus::kPendingEval) {
           batch_boards[static_cast<size_t>(batch_n)] = slot.board;
           ++batch_n;
           continue;
         }
+        if (status == PlayoutStatus::kPendingExpand) {
+          exp_slot->visitor.trajectories.swap(slot.visitor.trajectories);
+          exp_boards[static_cast<size_t>(exp_n)] = exp_slot->board;
+          exp_moves[static_cast<size_t>(exp_n)] = std::move(exp_slot->moves);
+          ++exp_n;
+          continue;
+        }
         if (status == PlayoutStatus::kDiscarded) {
           unwind(slot.visitor.trajectories);
+          if (++discards >= eval_batch_size && (batch_n + exp_n) > 0) break;
           continue;
         }
         if (++local_playouts >= playout_batch) {
@@ -944,10 +1027,9 @@ void UCTSearcher::ParallelUctSearch() {
                                      : 1.0f - slot.visitor.value_win;
         if (!BackupTrajectory(slot.visitor.trajectories, edge_value)) {
           unwind(slot.visitor.trajectories);
-          for (int k = 0; k < batch_n; ++k) {
-            unwind(batch[static_cast<size_t>(k)].visitor.trajectories);
-          }
+          abort_pending(batch_n, exp_n);
           batch_n = 0;
+          exp_n = 0;
           owner_->Stop();
           fatal_stop = true;
           break;
@@ -956,12 +1038,78 @@ void UCTSearcher::ParallelUctSearch() {
         periodic_housekeeping();
       }
 
-      if (batch_n > 0) {
+      // Batched MB4 policy evaluation (512-bit SME SMOPA), then immediately
+      // advance each expanded trajectory into its first child eval.
+      if (!fatal_stop && exp_n > 0) {
+        evaluator_.PolicyBatch(exp_boards.data(), exp_moves.data(), exp_n,
+                               exp_logits_ptrs.data());
+        for (int i = 0; i < exp_n; ++i) {
+          PendingExpand& ex = exp_batch[static_cast<size_t>(i)];
+          const MoveList& moves = exp_moves[static_cast<size_t>(i)];
+          ex.node->ExpandNode(moves);
+          ApplyPriors(ex.board, ex.node, moves, ex.parent_edge, ex.depth,
+                      exp_logits_ptrs[static_cast<size_t>(i)]);
+          ex.node->SetExpanded();
+          ++local_expansions_;
+        }
+        for (int i = 0; i < exp_n; ++i) {
+          PendingExpand& ex = exp_batch[static_cast<size_t>(i)];
+          if (fatal_stop) {
+            unwind(ex.visitor.trajectories);
+            continue;
+          }
+          PendingLeaf& slot = batch[static_cast<size_t>(batch_n)];
+          slot.visitor.trajectories.swap(ex.visitor.trajectories);
+          slot.visitor.value_win = 0.5f;
+          slot.visitor.terminal_value = 0.5f;
+          slot.node = nullptr;
+          slot.parent_edge = nullptr;
+          slot.key = 0;
+          const PlayoutStatus status = UctSearch(
+              &ex.board, ex.parent_edge, ex.node, slot.visitor, ex.depth,
+              &slot, nullptr);
+          if (status == PlayoutStatus::kPendingEval) {
+            batch_boards[static_cast<size_t>(batch_n)] = slot.board;
+            ++batch_n;
+            continue;
+          }
+          if (status == PlayoutStatus::kDiscarded) {
+            unwind(slot.visitor.trajectories);
+            continue;
+          }
+          if (++local_playouts >= playout_batch) {
+            owner_->playout_count_.fetch_add(local_playouts,
+                                             std::memory_order_relaxed);
+            local_playouts = 0;
+          }
+          const float edge_value = status == PlayoutStatus::kTerminal
+                                       ? slot.visitor.terminal_value
+                                       : 1.0f - slot.visitor.value_win;
+          if (!BackupTrajectory(slot.visitor.trajectories, edge_value)) {
+            unwind(slot.visitor.trajectories);
+            for (int k = 0; k < batch_n; ++k) {
+              if (batch[static_cast<size_t>(k)].node) {
+                batch[static_cast<size_t>(k)].node->AbortEval();
+              }
+              unwind(batch[static_cast<size_t>(k)].visitor.trajectories);
+            }
+            batch_n = 0;
+            owner_->Stop();
+            fatal_stop = true;
+            continue;
+          }
+          if (cfg.use_butterfly) UpdateButterfly(slot.visitor, edge_value);
+          periodic_housekeeping();
+        }
+      }
+
+      if (!fatal_stop && batch_n > 0) {
         evaluator_.EvaluateBatch(batch_boards.data(), batch_n,
                                  batch_wdls.data());
         local_evals_ += static_cast<uint64_t>(batch_n);
         for (int i = 0; i < batch_n; ++i) {
           PendingLeaf& slot = batch[static_cast<size_t>(i)];
+          if (slot.node) slot.node->SetEvaled();
           float raw_q = 0.5f;
           const float value_win = FinalizeLeafWdl(
               slot.board, slot.key, batch_wdls[static_cast<size_t>(i)], &raw_q);
@@ -980,6 +1128,9 @@ void UCTSearcher::ParallelUctSearch() {
           }
           if (!BackupTrajectory(slot.visitor.trajectories, edge_value)) {
             for (int k = i; k < batch_n; ++k) {
+              if (k > i && batch[static_cast<size_t>(k)].node) {
+                batch[static_cast<size_t>(k)].node->AbortEval();
+              }
               unwind(batch[static_cast<size_t>(k)].visitor.trajectories);
             }
             owner_->Stop();

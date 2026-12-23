@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 
 #include "nnue/simd.h"
 
@@ -98,6 +99,14 @@ bool PolicyNet::Load(const std::string& path, std::string* err) {
     simd::PackGemmWeights(h1_w, h1_, l1_ / 2, h1_w_packed_.data());
     h2_w_packed_.Allocate(simd::GemmPackedBytes(h2_, h1_));
     simd::PackGemmWeights(h2_w, h2_, h1_, h2_w_packed_.data());
+    if (const size_t sb1 = simd::SparseMatVecBytes(h1_, l1_ / 2)) {
+      h1_w_sparse_.Allocate(sb1);
+      simd::PackSparseMatVecWeights(h1_w, h1_, l1_ / 2, h1_w_sparse_.data());
+    }
+    if (const size_t sb2 = simd::SparseMatVecBytes(h2_, h1_)) {
+      h2_w_sparse_.Allocate(sb2);
+      simd::PackSparseMatVecWeights(h2_w, h2_, h1_, h2_w_sparse_.data());
+    }
     return true;
   }
 
@@ -117,10 +126,18 @@ PolicyScratch::PolicyScratch(const PolicyNet& net)
       hl_(net.l1() / 2),
       hl_packed_(net.is_deep_trunk() ? 0 : net.l1()) {
   if (net.is_deep_trunk()) {
-    act_i8_.Allocate(static_cast<size_t>(net.l1() / 2));
-    h1_i8_.Allocate(static_cast<size_t>(net.h1()));
-    h2_i8_.Allocate(static_cast<size_t>(net.h2()));
-    acc_i32_.Allocate(static_cast<size_t>(std::max(net.h1(), net.h2())));
+    const size_t half = static_cast<size_t>(net.l1() / 2);
+    const size_t h1 = static_cast<size_t>(net.h1());
+    const size_t h2 = static_cast<size_t>(net.h2());
+    const size_t hmax = std::max(h1, h2);
+    act_i8_.Allocate(half);
+    h1_i8_.Allocate(h1);
+    h2_i8_.Allocate(h2);
+    acc_i32_.Allocate(hmax);
+    batch_act_i8_.Allocate(static_cast<size_t>(kMaxEvalBatch) * half);
+    batch_h1_i8_.Allocate(static_cast<size_t>(kMaxEvalBatch) * h1);
+    batch_h2_i8_.Allocate(static_cast<size_t>(kMaxEvalBatch) * h2);
+    batch_acc_i32_.Allocate(static_cast<size_t>(kMaxEvalBatch) * hmax);
   }
 }
 
@@ -153,13 +170,15 @@ void PolicyScratch::ComputeHidden(const ShogiBoard& board) {
 
   const int h1 = net_->h1();
   const int h2 = net_->h2();
-  simd::GemmI8I8(act, net_->h1_w, net_->h1_w_packed(), acc_i32_.data(), 1, h1, half);
+  simd::GemmI8I8(act, net_->h1_w, net_->h1_w_packed(), acc_i32_.data(), 1, h1, half,
+                 net_->h1_w_sparse());
   for (int j = 0; j < h1; ++j) {
     const int32_t c = std::clamp((acc_i32_[j] + net_->h1_b[j] + 32) >> kDenseShift, 0, kQA);
     h1_i8_[j] = static_cast<int8_t>(std::min((c * c) >> 7, 127));
   }
 
-  simd::GemmI8I8(h1_i8_.data(), net_->h2_w, net_->h2_w_packed(), acc_i32_.data(), 1, h2, h1);
+  simd::GemmI8I8(h1_i8_.data(), net_->h2_w, net_->h2_w_packed(), acc_i32_.data(), 1, h2, h1,
+                 net_->h2_w_sparse());
   for (int j = 0; j < h2; ++j) {
     const int32_t c = std::clamp((acc_i32_[j] + net_->h2_b[j] + 32) >> kDenseShift, 0, kQA);
     h2_i8_[j] = static_cast<int8_t>(std::min((c * c) >> 7, 127));
@@ -167,7 +186,21 @@ void PolicyScratch::ComputeHidden(const ShogiBoard& board) {
 
   if (net_->has_move_feats()) {
     const float inv_scale = 1.0f / static_cast<float>(kQA * kDenseQW);
-    for (int f = 0; f < kPolicyMoveFeats; ++f) {
+    int f = 0;
+    for (; f + 4 <= kPolicyMoveFeats; f += 4) {
+      int32_t dots[4];
+      simd::DotI8I8x4(h2_i8_.data(),
+                      net_->mv_w + static_cast<size_t>(f + 0) * h2,
+                      net_->mv_w + static_cast<size_t>(f + 1) * h2,
+                      net_->mv_w + static_cast<size_t>(f + 2) * h2,
+                      net_->mv_w + static_cast<size_t>(f + 3) * h2,
+                      h2, dots);
+      for (int k = 0; k < 4; ++k) {
+        feat_scores_[f + k] =
+            static_cast<float>(dots[k] + net_->mv_b[f + k]) * inv_scale;
+      }
+    }
+    for (; f < kPolicyMoveFeats; ++f) {
       const int32_t dot =
           simd::DotI8I8x1(h2_i8_.data(), net_->mv_w + static_cast<size_t>(f) * h2, h2);
       feat_scores_[f] = static_cast<float>(dot + net_->mv_b[f]) * inv_scale;
@@ -312,6 +345,140 @@ void PolicyScratch::Logits(const ShogiBoard& board, const MoveList& moves,
     float v = static_cast<float>(dot + net_->out_b_i32[bk]) * inv_scale;
     if (use_feats) v += SumTacticalScores(masks[i], feat_scores_);
     logits[i] = v;
+  }
+}
+
+void PolicyScratch::LogitsBatch(const ShogiBoard* boards,
+                                const MoveList* move_lists, int count,
+                                float* const* logits_out) {
+  if (!net_->is_deep_trunk() || count <= 1) {
+    for (int i = 0; i < count; ++i) {
+      Logits(boards[i], move_lists[i], logits_out[i]);
+    }
+    return;
+  }
+
+  const int half = l1_ / 2;
+  const int h1 = net_->h1();
+  const int h2 = net_->h2();
+  const size_t stride = static_cast<size_t>(l1_);
+  const float inv_scale = 1.0f / static_cast<float>(kQA * kDenseQW);
+  const bool use_feats = net_->has_move_feats();
+  const bool see = net_->see_doubling();
+
+  for (int base = 0; base < count; base += kMaxEvalBatch) {
+    const int B = std::min(kMaxEvalBatch, count - base);
+
+    for (int b = 0; b < B; ++b) {
+      ++expansions_;
+      PolicyFeatures(boards[base + b], &feats_);
+      for (int i = 0; i < feats_.n; ++i) {
+        simd::Prefetch(net_->l1_w + feats_.idx[i] * stride);
+      }
+      rows_ += static_cast<uint64_t>(feats_.n);
+      simd::AccumulatePairwise(net_->l1_b, l1_, net_->l1_w, stride, feats_.idx,
+                               feats_.n, kQA, 7, hl_.data());
+      int8_t* dst = batch_act_i8_.data() + static_cast<size_t>(b) * half;
+      for (int i = 0; i < half; ++i) {
+        dst[i] = static_cast<int8_t>(std::min<int16_t>(hl_[i], 127));
+      }
+    }
+
+    // Batched H1 GEMM (512-bit SME SMOPA when B >= 2).
+    simd::GemmI8I8(batch_act_i8_.data(), net_->h1_w, net_->h1_w_packed(),
+                   batch_acc_i32_.data(), B, h1, half);
+    for (int b = 0; b < B; ++b) {
+      const int32_t* acc = batch_acc_i32_.data() + static_cast<size_t>(b) * h1;
+      int8_t* dst = batch_h1_i8_.data() + static_cast<size_t>(b) * h1;
+      for (int j = 0; j < h1; ++j) {
+        const int32_t c = std::clamp((acc[j] + net_->h1_b[j] + 32) >> kDenseShift, 0, kQA);
+        dst[j] = static_cast<int8_t>(std::min((c * c) >> 7, 127));
+      }
+    }
+
+    // Batched H2 GEMM (512-bit SME SMOPA when B >= 2).
+    simd::GemmI8I8(batch_h1_i8_.data(), net_->h2_w, net_->h2_w_packed(),
+                   batch_acc_i32_.data(), B, h2, h1);
+    for (int b = 0; b < B; ++b) {
+      const int32_t* acc = batch_acc_i32_.data() + static_cast<size_t>(b) * h2;
+      int8_t* dst = batch_h2_i8_.data() + static_cast<size_t>(b) * h2;
+      for (int j = 0; j < h2; ++j) {
+        const int32_t c = std::clamp((acc[j] + net_->h2_b[j] + 32) >> kDenseShift, 0, kQA);
+        dst[j] = static_cast<int8_t>(std::min((c * c) >> 7, 127));
+      }
+    }
+
+    // Per-board sparse move readout + optional tactical feature bonus.
+    int buckets[lczero::kMaxLegalMoves];
+    uint32_t masks[lczero::kMaxLegalMoves];
+    float fscores[kPolicyMoveFeats];
+    for (int b = 0; b < B; ++b) {
+      const ShogiBoard& board = boards[base + b];
+      const MoveList& moves = move_lists[base + b];
+      float* logits = logits_out[base + b];
+      const int8_t* h2_row = batch_h2_i8_.data() + static_cast<size_t>(b) * h2;
+      const int n = moves.size();
+      const MoveBucketContext mb_ctx = MakeMoveBucketContext(board);
+      MoveTacticalContext tact_ctx;
+      if (use_feats) {
+        tact_ctx = MakeMoveTacticalContext(board, mb_ctx);
+        for (int f = 0; f < kPolicyMoveFeats; ++f) {
+          const int32_t dot =
+              simd::DotI8I8x1(h2_row, net_->mv_w + static_cast<size_t>(f) * h2, h2);
+          fscores[f] = static_cast<float>(dot + net_->mv_b[f]) * inv_scale;
+        }
+      }
+      for (int i = 0; i < n; ++i) {
+        const Move m = moves[i];
+        const int base_bk = MoveBucket(board, mb_ctx, m);
+        const bool see_good = (see || use_feats) ? MoveSeeGood(board, m) : false;
+        buckets[i] = see ? (base_bk + (see_good ? kNumBuckets : 0)) : base_bk;
+        if (use_feats) {
+          const bool check = MoveGivesCheck(board, mb_ctx, m);
+          masks[i] = MoveTacticalMask(board, mb_ctx, tact_ctx, m, check, see_good);
+        }
+      }
+      int i = 0;
+      for (; i + 4 <= n; i += 4) {
+        if (i + 4 < n) {
+          const int p_end = (i + 8 < n) ? (i + 8) : n;
+          for (int p = i + 4; p < p_end; ++p) {
+            const int8_t* next_row =
+                net_->out_w + static_cast<size_t>(buckets[p]) * h2;
+            for (int off = 0; off < h2; off += 128) simd::Prefetch(next_row + off);
+          }
+        }
+        const int b0 = buckets[i];
+        const int b1 = buckets[i + 1];
+        const int b2 = buckets[i + 2];
+        const int b3 = buckets[i + 3];
+        int32_t dots[4];
+        simd::DotI8I8x4(h2_row,
+                        net_->out_w + static_cast<size_t>(b0) * h2,
+                        net_->out_w + static_cast<size_t>(b1) * h2,
+                        net_->out_w + static_cast<size_t>(b2) * h2,
+                        net_->out_w + static_cast<size_t>(b3) * h2,
+                        h2, dots);
+        logits[i + 0] = static_cast<float>(dots[0] + net_->out_b_i32[b0]) * inv_scale;
+        logits[i + 1] = static_cast<float>(dots[1] + net_->out_b_i32[b1]) * inv_scale;
+        logits[i + 2] = static_cast<float>(dots[2] + net_->out_b_i32[b2]) * inv_scale;
+        logits[i + 3] = static_cast<float>(dots[3] + net_->out_b_i32[b3]) * inv_scale;
+        if (use_feats) {
+          logits[i + 0] += SumTacticalScores(masks[i + 0], fscores);
+          logits[i + 1] += SumTacticalScores(masks[i + 1], fscores);
+          logits[i + 2] += SumTacticalScores(masks[i + 2], fscores);
+          logits[i + 3] += SumTacticalScores(masks[i + 3], fscores);
+        }
+      }
+      for (; i < n; ++i) {
+        const int bk = buckets[i];
+        const int8_t* row = net_->out_w + static_cast<size_t>(bk) * h2;
+        const int32_t dot = simd::DotI8I8x1(h2_row, row, h2);
+        float v = static_cast<float>(dot + net_->out_b_i32[bk]) * inv_scale;
+        if (use_feats) v += SumTacticalScores(masks[i], fscores);
+        logits[i] = v;
+      }
+    }
   }
 }
 

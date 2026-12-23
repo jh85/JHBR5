@@ -96,26 +96,48 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
     l4_b = file_.TensorAs<float>("l4_b", DType::kF32, {S, 3}, err);
     if (!l4_w || !l4_b) return false;
 
-    // Pack GEMM weights once for the active ISA.
+    // Pack GEMM weights once for the active ISA (batched SME/i8mm + B=1 K-major sparse).
     l2_packed_stride_ = simd::GemmPackedBytes(l2_, static_cast<int>(half3));
     l2_w_packed_.Allocate(S * l2_packed_stride_);
+    l2_sparse_stride_ = simd::SparseMatVecBytes(l2_, static_cast<int>(half3));
+    if (l2_sparse_stride_) l2_w_sparse_.Allocate(S * l2_sparse_stride_);
     for (int s = 0; s < kValueStacks; ++s) {
-      simd::PackGemmWeights(l2_w_i8 + static_cast<size_t>(s) * L2 * half3, l2_,
-                            static_cast<int>(half3),
+      const int8_t* w_s = l2_w_i8 + static_cast<size_t>(s) * L2 * half3;
+      simd::PackGemmWeights(w_s, l2_, static_cast<int>(half3),
                             l2_w_packed_.data() + static_cast<size_t>(s) * l2_packed_stride_);
+      if (l2_sparse_stride_) {
+        simd::PackSparseMatVecWeights(
+            w_s, l2_, static_cast<int>(half3),
+            l2_w_sparse_.data() + static_cast<size_t>(s) * l2_sparse_stride_);
+      }
     }
     if (num_res_blocks_ > 0) {
       res_packed_stride_ = simd::GemmPackedBytes(l2_, l2_);
+      res_sparse_stride_ = simd::SparseMatVecBytes(l2_, l2_);
       for (int r = 0; r < num_res_blocks_; ++r) {
         res_w1_packed_[r].Allocate(S * res_packed_stride_);
         res_w2_packed_[r].Allocate(S * res_packed_stride_);
+        if (res_sparse_stride_) {
+          res_w1_sparse_[r].Allocate(S * res_sparse_stride_);
+          res_w2_sparse_[r].Allocate(S * res_sparse_stride_);
+        }
         for (int s = 0; s < kValueStacks; ++s) {
+          const int8_t* w1_s = res_w1[r] + static_cast<size_t>(s) * L2 * L2;
+          const int8_t* w2_s = res_w2[r] + static_cast<size_t>(s) * L2 * L2;
           simd::PackGemmWeights(
-              res_w1[r] + static_cast<size_t>(s) * L2 * L2, l2_, l2_,
+              w1_s, l2_, l2_,
               res_w1_packed_[r].data() + static_cast<size_t>(s) * res_packed_stride_);
           simd::PackGemmWeights(
-              res_w2[r] + static_cast<size_t>(s) * L2 * L2, l2_, l2_,
+              w2_s, l2_, l2_,
               res_w2_packed_[r].data() + static_cast<size_t>(s) * res_packed_stride_);
+          if (res_sparse_stride_) {
+            simd::PackSparseMatVecWeights(
+                w1_s, l2_, l2_,
+                res_w1_sparse_[r].data() + static_cast<size_t>(s) * res_sparse_stride_);
+            simd::PackSparseMatVecWeights(
+                w2_s, l2_, l2_,
+                res_w2_sparse_[r].data() + static_cast<size_t>(s) * res_sparse_stride_);
+          }
         }
       }
     }
@@ -400,7 +422,8 @@ void ValueScratch::EvaluateBatch(const ShogiBoard* boards, int count,
       // Layer 2: int8[bs][n2] * int8[l2][n2]^T + int32[l2] -> SCReLU -> int8[0..127]
       const int8_t* l2_w_s = net_->l2_w_i8 + static_cast<size_t>(s) * l2 * n2;
       const int32_t* l2_b_s = net_->l2_b_i32 + static_cast<size_t>(s) * l2;
-      simd::GemmI8I8(a_ptr, l2_w_s, net_->l2_w_packed(s), batch_acc_.data(), bs, l2, n2);
+      simd::GemmI8I8(a_ptr, l2_w_s, net_->l2_w_packed(s), batch_acc_.data(), bs, l2, n2,
+                     net_->l2_w_sparse(s));
       for (int r = 0; r < bs; ++r) {
         const int32_t* acc = batch_acc_.data() + static_cast<size_t>(r) * l2;
         int8_t* h0 = batch_h0_.data() + static_cast<size_t>(r) * l2;
@@ -421,7 +444,8 @@ void ValueScratch::EvaluateBatch(const ShogiBoard* boards, int count,
           const int8_t* w1_s = net_->res_w1[rb] + static_cast<size_t>(s) * l2 * l2;
           const int32_t* b1_s = net_->res_b1[rb] + static_cast<size_t>(s) * l2;
           simd::GemmI8I8(h_cur, w1_s, net_->res_w1_packed(rb, s),
-                         batch_acc_.data(), bs, l2, l2);
+                         batch_acc_.data(), bs, l2, l2,
+                         net_->res_w1_sparse(rb, s));
           for (int r = 0; r < bs; ++r) {
             const int32_t* acc = batch_acc_.data() + static_cast<size_t>(r) * l2;
             int8_t* mid = batch_mid_.data() + static_cast<size_t>(r) * l2;
@@ -434,7 +458,8 @@ void ValueScratch::EvaluateBatch(const ShogiBoard* boards, int count,
           const int8_t* w2_s = net_->res_w2[rb] + static_cast<size_t>(s) * l2 * l2;
           const int32_t* b2_s = net_->res_b2[rb] + static_cast<size_t>(s) * l2;
           simd::GemmI8I8(batch_mid_.data(), w2_s, net_->res_w2_packed(rb, s),
-                         batch_acc_.data(), bs, l2, l2);
+                         batch_acc_.data(), bs, l2, l2,
+                         net_->res_w2_sparse(rb, s));
           for (int r = 0; r < bs; ++r) {
             const int32_t* acc = batch_acc_.data() + static_cast<size_t>(r) * l2;
             int8_t* h_row = h_cur + static_cast<size_t>(r) * l2;

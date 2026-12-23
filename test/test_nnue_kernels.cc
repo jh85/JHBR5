@@ -130,6 +130,26 @@ void RunGemmCase(int B, int N, int K, int seed) {
     std::printf("FAIL GemmI8I8 B=%d N=%d K=%d seed=%d\n", B, N, K, seed);
     ++failures;
   }
+
+  // Also test K-major NNZ-sparse B=1 matvec with ~60% zero chunks (realistic SCReLU).
+  if (B == 1) {
+    const size_t sb = simd::SparseMatVecBytes(N, K);
+    nnue::AlignedBuffer<int8_t> W_sparse(sb);
+    if (sb) simd::PackSparseMatVecWeights(W.data(), N, K, W_sparse.data());
+    for (size_t i = 0; i < A.size(); ++i) {
+      if ((rng.Next() & 7) != 0) A[i] = 0;  // ~12.5% non-zero bytes
+    }
+    simd::force_scalar = false;
+    simd::GemmI8I8(A.data(), W.data(), W_packed.data(), C_v.data(), 1, N, K,
+                   sb ? W_sparse.data() : nullptr);
+    simd::force_scalar = true;
+    simd::GemmI8I8(A.data(), W.data(), W_packed.data(), C_s.data(), 1, N, K);
+    simd::force_scalar = false;
+    if (std::memcmp(C_s.data(), C_v.data(), static_cast<size_t>(N) * sizeof(int32_t)) != 0) {
+      std::printf("FAIL GemmI8I8(sparse) N=%d K=%d seed=%d\n", N, K, seed);
+      ++failures;
+    }
+  }
 }
 
 }  // namespace

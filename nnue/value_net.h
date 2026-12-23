@@ -54,6 +54,21 @@ class ValueNet {
   const int8_t* res_w2_packed(int r, int stack) const {
     return res_w2_packed_[r].data() + static_cast<size_t>(stack) * res_packed_stride_;
   }
+  const int8_t* l2_w_sparse(int stack) const {
+    return l2_sparse_stride_
+               ? (l2_w_sparse_.data() + static_cast<size_t>(stack) * l2_sparse_stride_)
+               : nullptr;
+  }
+  const int8_t* res_w1_sparse(int r, int stack) const {
+    return res_sparse_stride_
+               ? (res_w1_sparse_[r].data() + static_cast<size_t>(stack) * res_sparse_stride_)
+               : nullptr;
+  }
+  const int8_t* res_w2_sparse(int r, int stack) const {
+    return res_sparse_stride_
+               ? (res_w2_sparse_[r].data() + static_cast<size_t>(stack) * res_sparse_stride_)
+               : nullptr;
+  }
 
   const float* l4_w = nullptr;      // [kValueStacks][3][l3 or l2]
   const float* l4_b = nullptr;      // [kValueStacks][3]
@@ -75,9 +90,14 @@ class ValueNet {
   int num_res_blocks_ = 0;
   size_t l2_packed_stride_ = 0;
   size_t res_packed_stride_ = 0;
+  size_t l2_sparse_stride_ = 0;
+  size_t res_sparse_stride_ = 0;
   AlignedBuffer<int8_t> l2_w_packed_;
   AlignedBuffer<int8_t> res_w1_packed_[kMaxValueResBlocks];
   AlignedBuffer<int8_t> res_w2_packed_[kMaxValueResBlocks];
+  AlignedBuffer<int8_t> l2_w_sparse_;
+  AlignedBuffer<int8_t> res_w1_sparse_[kMaxValueResBlocks];
+  AlignedBuffer<int8_t> res_w2_sparse_[kMaxValueResBlocks];
 };
 
 // Per-thread state: finny caches for the two frames plus work buffers.

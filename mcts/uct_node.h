@@ -119,21 +119,50 @@ struct TreeMemory {
 };
 
 // Node state machine (docs/DESIGN.md §7.2):
-//   kFresh      never visited
-//   kEvaluated  value network evaluated on the first visit, no children yet
-//   kExpanded   legal moves generated and policy priors assigned
+//   kFresh       never visited
+//   kEvaluating  temporarily claimed by a worker for batched value evaluation
+//   kEvaluated   value network evaluated on the first visit, no children yet
+//   kExpanded    legal moves generated and policy priors assigned
+//   kExpanding   temporarily claimed by a worker for batched policy expansion
 struct uct_node_t {
-  enum : uint8_t { kFresh = 0, kEvaluated = 1, kExpanded = 2 };
+  enum : uint8_t {
+    kFresh = 0,
+    kEvaluated = 1,
+    kExpanded = 2,
+    kExpanding = 3,
+    kEvaluating = 4,
+  };
 
   uct_node_t();
   ~uct_node_t();
 
   bool IsEvaled() const {
-    return state.load(std::memory_order_acquire) != kFresh;
+    const uint8_t s = state.load(std::memory_order_acquire);
+    return s != kFresh && s != kEvaluating;
+  }
+  bool IsEvaluating() const {
+    return state.load(std::memory_order_acquire) == kEvaluating;
   }
   bool IsExpanded() const {
     return state.load(std::memory_order_acquire) == kExpanded;
   }
+  bool IsExpanding() const {
+    return state.load(std::memory_order_acquire) == kExpanding;
+  }
+  bool TryClaimEval() {
+    uint8_t expected = kFresh;
+    return state.compare_exchange_strong(expected, kEvaluating,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire);
+  }
+  void AbortEval() { state.store(kFresh, std::memory_order_release); }
+  bool TryClaimExpand() {
+    uint8_t expected = kEvaluated;
+    return state.compare_exchange_strong(expected, kExpanding,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire);
+  }
+  void AbortExpand() { state.store(kEvaluated, std::memory_order_release); }
   void SetEvaled() { state.store(kEvaluated, std::memory_order_release); }
   void SetExpanded() { state.store(kExpanded, std::memory_order_release); }
 
