@@ -12,6 +12,7 @@ using dlshogi_mcts::BackupTrajectory;
 using dlshogi_mcts::EdgeOutcome;
 using dlshogi_mcts::PuctParameters;
 using dlshogi_mcts::ResolveTerminalEdge;
+using dlshogi_mcts::SelectBestChild;
 using dlshogi_mcts::SelectPuctChild;
 using dlshogi_mcts::TryGetProvenEdgeValue;
 using dlshogi_mcts::child_node_t;
@@ -318,6 +319,83 @@ void TestVarianceScalingNarrowsLopsidedExploration() {
         SelectPuctChild(nullptr, &node, focused) == 0);
 }
 
+void TestSelectBestChildLcb() {
+  // 1. Stale/draw-inflated visits scenario (ShogiZone Game #20 ply 97):
+  // child 0 has 13.58M visits at Q=0.5054; child 1 has 5.45M visits at Q=0.5253.
+  {
+    uct_node_t node;
+    InitNode(&node, 2);
+    node.child[0].move_count.store(13580228);
+    node.child[0].win.store(13580228.0f * 0.5054f);
+    node.child[0].nnrate = 0.5f;
+    node.child[1].move_count.store(5449277);
+    node.child[1].win.store(5449277.0f * 0.5253f);
+    node.child[1].nnrate = 0.5f;
+
+    Check("raw visits (lcb_stdevs=0) keeps higher-visit stale child",
+          SelectBestChild(&node, 0.0f, 0.10f) == 0);
+    Check("LCB (lcb_stdevs=2.0) overturns stale-visit child for higher-Q move",
+          SelectBestChild(&node, 2.0f, 0.10f) == 1);
+    Check("LCB (lcb_stdevs=4.0) also overturns stale-visit child",
+          SelectBestChild(&node, 4.0f, 0.10f) == 1);
+  }
+
+  // 2. Low-visit noise guard: noisy high-Q child below min_visit_ratio is ignored.
+  {
+    uct_node_t node;
+    InitNode(&node, 3);
+    node.child[0].move_count.store(1000);
+    node.child[0].win.store(550.0f);  // Q = 0.55
+    node.child[0].nnrate = 0.6f;
+    node.child[1].move_count.store(10);
+    node.child[1].win.store(9.0f);    // Q = 0.90, below 10% visit floor
+    node.child[1].nnrate = 0.2f;
+    node.child[2].move_count.store(120);
+    node.child[2].win.store(68.4f);   // Q = 0.57, LCB=0.57-2*sqrt(0.245/120)=0.4796 < 0.5185
+    node.child[2].nnrate = 0.2f;
+
+    Check("LCB ignores noisy low-visit move and uncertain runner-up",
+          SelectBestChild(&node, 2.0f, 0.10f) == 0);
+  }
+
+  // 3. Proven win always wins immediately; proven losses are skipped; all-loss
+  // falls back to highest visits cleanly.
+  {
+    uct_node_t node;
+    InitNode(&node, 3);
+    node.child[0].move_count.store(10000);
+    node.child[0].win.store(8000.0f);
+    node.child[0].SetWin();  // proven loss for mover
+    node.child[1].move_count.store(500);
+    node.child[1].win.store(250.0f);
+    node.child[2].move_count.store(1);
+    node.child[2].win.store(1.0f);
+    node.child[2].SetLose();  // proven win for mover
+
+    Check("LCB selects proven win immediately regardless of visits",
+          SelectBestChild(&node, 2.0f, 0.10f) == 2);
+
+    uct_node_t no_win;
+    InitNode(&no_win, 2);
+    no_win.child[0].move_count.store(10000);
+    no_win.child[0].win.store(9000.0f);
+    no_win.child[0].SetWin();
+    no_win.child[1].move_count.store(100);
+    no_win.child[1].win.store(40.0f);
+    Check("LCB skips proven loss even with huge visits",
+          SelectBestChild(&no_win, 2.0f, 0.10f) == 1);
+
+    uct_node_t all_loss;
+    InitNode(&all_loss, 2);
+    all_loss.child[0].move_count.store(50);
+    all_loss.child[0].SetWin();
+    all_loss.child[1].move_count.store(500);
+    all_loss.child[1].SetWin();
+    Check("all-losing node falls back to highest-visit child",
+          SelectBestChild(&all_loss, 2.0f, 0.10f) == 1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -332,6 +410,7 @@ int main() {
   TestProvenStatePropagation();
   TestEnteringKingRules();
   TestVarianceScalingNarrowsLopsidedExploration();
+  TestSelectBestChildLcb();
 
   std::printf("\n=== Search primitives: %d failed ===\n", failures);
   return failures == 0 ? 0 : 1;

@@ -277,6 +277,8 @@ void USIEngine::CmdUsi() {
   Send("option name ScoreUtilityWeight type string default 0.0");
   Send("option name ScoreUtilityScale type string default 3.5");
   Send("option name CpuctVarianceScale type string default 0.0");
+  Send("option name LcbStdevs type string default 2.0");
+  Send("option name LcbMinVisitRatio type string default 0.10");
   Send("option name MlhWeight type string default 0.0");
   Send("option name MlhRefPlies type string default 60.0");
   Send("option name RootMateDepth type spin default 7 min 0 max 7");
@@ -658,6 +660,12 @@ void USIEngine::RegisterOptionParsers() {
 
   option_parsers_["cpuctvariancescale"] =
       float_option(&dlshogi_mcts::SearchConfig::cpuct_variance_scale, 0.0f, 1.0f);
+
+  option_parsers_["lcbstdevs"] =
+      float_option(&dlshogi_mcts::SearchConfig::lcb_stdevs, 0.0f, 20.0f);
+
+  option_parsers_["lcbminvisitratio"] =
+      float_option(&dlshogi_mcts::SearchConfig::lcb_min_visit_ratio, 0.0f, 1.0f);
 
   option_parsers_["mlhweight"] =
       float_option(&dlshogi_mcts::SearchConfig::mlh_weight, 0.0f, 0.25f);

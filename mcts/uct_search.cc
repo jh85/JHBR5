@@ -430,22 +430,8 @@ void Search::MaybeManageTime(bool force) {
 }
 
 unsigned Search::SelectBestChild(const uct_node_t* node) const {
-  unsigned best = 0;
-  int best_visits = std::numeric_limits<int>::min();
-  float best_prior = -1.0f;
-  for (int i = 0; i < node->child_num; ++i) {
-    const auto& child = node->child[i];
-    const int visits = child.move_count.load(std::memory_order_acquire);
-    if (child.IsLose()) return i;
-    if (child.IsWin()) continue;
-    if (visits > best_visits ||
-        (visits == best_visits && child.nnrate > best_prior)) {
-      best_visits = visits;
-      best_prior = child.nnrate;
-      best = static_cast<unsigned>(i);
-    }
-  }
-  return best;
+  return dlshogi_mcts::SelectBestChild(node, config_.lcb_stdevs,
+                                       config_.lcb_min_visit_ratio);
 }
 
 SearchResult Search::Run(ShogiBoard board, uint64_t starting_pos_key,

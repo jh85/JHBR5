@@ -97,6 +97,12 @@ struct SearchConfig {
   // Outcome-variance cpuct narrowing in lopsided positions. 0 = disabled.
   float cpuct_variance_scale = 0.0f;
 
+  // Lower Confidence Bound (LCB) best-child selection to prevent stale reused
+  // or draw-inflated visit counts from locking in inferior moves.
+  // lcb_stdevs <= 0 falls back to pure visit-count selection.
+  float lcb_stdevs = 2.0f;
+  float lcb_min_visit_ratio = 0.10f;
+
   // Lc0-style Moves-Left Head utility shaping (active when loaded ValueNet
   // provides an MLH head and mlh_weight > 0).
   float mlh_weight = 0.0f;

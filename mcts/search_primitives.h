@@ -50,6 +50,17 @@ bool TryGetProvenEdgeValue(const child_node_t* edge, float draw_value,
 unsigned SelectPuctChild(child_node_t* parent, uct_node_t* current,
                          const PuctParameters& params);
 
+// Select the best child from an expanded node for final move and PV reporting.
+// Proven winning moves (child.IsLose()) win immediately; proven losing moves
+// (child.IsWin()) are skipped unless every legal move is proven losing.
+// When lcb_stdevs > 0 and the highest-visit non-losing child has at least 16
+// visits, non-losing children with visits >= max(16, ceil(max_visits *
+// lcb_min_visit_ratio)) are ranked by Lower Confidence Bound:
+//   lcb = q - lcb_stdevs * sqrt(max(q * (1 - q), 0.01f) / visits)
+// Otherwise children are ranked by visit count (tie-broken by prior nnrate).
+unsigned SelectBestChild(const uct_node_t* node, float lcb_stdevs = 0.0f,
+                         float lcb_min_visit_ratio = 0.10f);
+
 // Back up a value that is already expressed from the perspective of the
 // player who traversed the final edge. Perspective is alternated exactly once
 // per edge while walking toward the root.

@@ -156,6 +156,80 @@ unsigned SelectPuctChild(child_node_t* parent, uct_node_t* current,
   return best;
 }
 
+unsigned SelectBestChild(const uct_node_t* node, float lcb_stdevs,
+                         float lcb_min_visit_ratio) {
+  if (!node || node->child_num <= 0 || !node->child) return 0;
+
+  unsigned visit_best = 0;
+  int max_visits = std::numeric_limits<int>::min();
+  float visit_best_prior = -1.0f;
+  bool has_non_losing = false;
+
+  unsigned fallback_best = 0;
+  int fallback_visits = std::numeric_limits<int>::min();
+  float fallback_prior = -1.0f;
+
+  for (int i = 0; i < node->child_num; ++i) {
+    const auto& child = node->child[i];
+    if (child.IsLose()) return static_cast<unsigned>(i);
+    const int visits = child.move_count.load(std::memory_order_acquire);
+    if (visits > fallback_visits ||
+        (visits == fallback_visits && child.nnrate > fallback_prior)) {
+      fallback_visits = visits;
+      fallback_prior = child.nnrate;
+      fallback_best = static_cast<unsigned>(i);
+    }
+    if (child.IsWin()) continue;
+    has_non_losing = true;
+    if (visits > max_visits ||
+        (visits == max_visits && child.nnrate > visit_best_prior)) {
+      max_visits = visits;
+      visit_best_prior = child.nnrate;
+      visit_best = static_cast<unsigned>(i);
+    }
+  }
+
+  if (!has_non_losing) return fallback_best;
+  if (lcb_stdevs <= 0.0f || max_visits < 16) return visit_best;
+
+  const float ratio = std::clamp(lcb_min_visit_ratio, 0.0f, 1.0f);
+  const int min_visits = std::max(
+      16, static_cast<int>(std::ceil(static_cast<double>(max_visits) *
+                                     static_cast<double>(ratio))));
+
+  unsigned lcb_best = visit_best;
+  float best_lcb = -std::numeric_limits<float>::infinity();
+  int best_lcb_visits = std::numeric_limits<int>::min();
+  float best_lcb_prior = -1.0f;
+  bool has_lcb = false;
+
+  for (int i = 0; i < node->child_num; ++i) {
+    const auto& child = node->child[i];
+    if (child.IsWin()) continue;
+    const int visits = child.move_count.load(std::memory_order_acquire);
+    if (visits < min_visits) continue;
+    const float raw_q =
+        child.win.load(std::memory_order_acquire) / static_cast<float>(visits);
+    if (!std::isfinite(raw_q)) continue;
+    const float q = std::clamp(raw_q, 0.0f, 1.0f);
+    const float var = std::max(q * (1.0f - q), 0.01f);
+    const float lcb =
+        q - lcb_stdevs * std::sqrt(var / static_cast<float>(visits));
+    if (!has_lcb || lcb > best_lcb ||
+        (lcb == best_lcb &&
+         (visits > best_lcb_visits ||
+          (visits == best_lcb_visits && child.nnrate > best_lcb_prior)))) {
+      has_lcb = true;
+      best_lcb = lcb;
+      best_lcb_visits = visits;
+      best_lcb_prior = child.nnrate;
+      lcb_best = static_cast<unsigned>(i);
+    }
+  }
+
+  return has_lcb ? lcb_best : visit_best;
+}
+
 bool BackupTrajectory(const std::vector<trajectory_t>& trajectory,
                       float leaf_parent_value) {
   if (!std::isfinite(leaf_parent_value)) {
