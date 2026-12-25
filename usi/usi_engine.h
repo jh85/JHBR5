@@ -37,6 +37,7 @@ class USIEngine {
   static constexpr const char* ENGINE_AUTHOR = "JHBR5 Team";
 
   USIEngine();
+  ~USIEngine();
 
   // Main loop: read USI commands from stdin, write responses to stdout.
   void Run();
@@ -51,6 +52,7 @@ class USIEngine {
   void CmdGo(const std::vector<std::string>& parts);
   void CmdGoMate(const std::vector<std::string>& parts);
   void CmdStop();
+  void CmdPonderHit();
   void CmdGameOver(const std::vector<std::string>& parts);
   void CmdDebug();
   void CmdBench(const std::vector<std::string>& parts);
@@ -58,6 +60,7 @@ class USIEngine {
   // --- Helpers ---
   void Send(const std::string& msg);
   void Log(const std::string& msg);
+  void JoinActiveSearch(bool force_stop);
   void EnsureSearch();
   // Loads the networks named by the ValueNet/PolicyNet options; returns
   // false (and logs) on failure.
@@ -85,18 +88,29 @@ class USIEngine {
   GoParameters ParseGoParameters(
       const std::vector<std::string>& parts) const;
   std::optional<std::string> ProbeOpeningBook();
+  struct ActiveGoState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool pondering = false;
+    bool ponder_hit = false;
+    bool stop_requested = false;
+    bool search_started = false;
+    bool finished = false;
+    std::chrono::steady_clock::time_point hit_time;
+    TimeBudget real_time_budget;
+    std::shared_ptr<RootMateState> root_mate;
+  };
   struct RootMateLaunch {
     std::shared_ptr<RootMateState> state;
     std::thread search_thread;
     std::thread watchdog_thread;
   };
   RootMateLaunch LaunchRootMateSearch(
+      const lczero::ShogiBoard& search_board,
       const TimeBudget& time_budget,
       std::chrono::steady_clock::time_point move_start_time,
       dlshogi_mcts::Search* mcts_search,
-      std::mutex& watchdog_mutex,
-      std::condition_variable& watchdog_cv,
-      bool& search_done,
+      const std::shared_ptr<ActiveGoState>& active_go,
       std::atomic<bool>& watchdog_fired);
   std::string FormatTimeBudgetForLog(const TimeBudget& budget,
                                      bool compact) const;
@@ -108,10 +122,14 @@ class USIEngine {
                          bool finished_before_stop,
                          bool watchdog_fired,
                          std::int64_t join_ms);
-  void SelectAndReportBestMove(const dlshogi_mcts::SearchResult& result,
+  void SelectAndReportBestMove(const lczero::ShogiBoard& search_board,
+                               const dlshogi_mcts::SearchResult& result,
                                const RootMateState& root_mate);
 
   // --- Members ---
+  mutable std::mutex io_mutex_;
+  std::thread search_thread_;
+  std::shared_ptr<ActiveGoState> active_go_;
   lczero::ShogiBoard board_;
   std::unique_ptr<jhbr5::nnue::NetworkSet> nets_;
   std::unique_ptr<dlshogi_mcts::Search> search_;
@@ -125,6 +143,7 @@ class USIEngine {
   std::string policy_net_path_ = "nets/policy.nn";
   bool nets_are_random_ = false;
   bool root_dist_output_ = false;
+  bool usi_ponder_ = false;
   int max_nodes_ = 100000000;  // CPU search is normally time limited
   bool root_mate_solver_bns_ = true;
   int max_move_time_ms_ = 0;

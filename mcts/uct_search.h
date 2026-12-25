@@ -188,11 +188,22 @@ class Search {
   // state, the evaluation cache and the history table.
   void PrepareForNewGame();
   void Stop() { stop_.store(true, std::memory_order_release); }
-  void SetMaxTime(float seconds) { config_.max_time = seconds; }
+  void SetPonder(bool ponder) {
+    pondering_.store(ponder, std::memory_order_release);
+  }
+  // Seamlessly transition an active `go ponder` search into normal timed play
+  // without discarding the live tree or accumulated ponder visits.
+  void PonderHit(const jhbr2::TimeBudget& budget,
+                 Clock::time_point hit_time = Clock::now());
+  void SetMaxTime(float seconds) {
+    config_.max_time = seconds;
+    max_time_sec_.store(seconds, std::memory_order_release);
+  }
   void SetMaxNodes(size_t n) { config_.max_nodes = static_cast<int>(n); }
   void SetTimeBudget(const jhbr2::TimeBudget& budget) {
     config_.time_budget = budget;
     config_.max_time = budget.mcts_time_seconds;
+    max_time_sec_.store(budget.mcts_time_seconds, std::memory_order_release);
   }
   const SearchConfig& config() const { return config_; }
 
@@ -227,15 +238,18 @@ class Search {
   alignas(64) std::atomic<bool> stop_{false};
   std::atomic<bool> adaptive_stop_{false};
   std::atomic<bool> tree_full_{false};
+  std::atomic<bool> pondering_{false};
+  std::atomic<float> max_time_sec_{0.0f};
   alignas(64) std::atomic<int> playout_count_{0};
+  std::atomic<int> playout_baseline_{0};
   alignas(64) std::atomic<uint64_t> evals_{0};
   std::atomic<uint64_t> expansions_{0};
   std::atomic<uint64_t> pv_mate_calls_{0};
   std::atomic<uint64_t> pv_mate_hits_{0};
   Timer timer_;
+  mutable std::mutex time_mutex_;
   jhbr2::AdaptiveTimeController time_controller_;
   std::atomic<int> last_time_check_ms_{-1000000};
-  std::atomic<bool> time_check_busy_{false};
   bool root_guard_cancelled_ = false;
   std::unique_ptr<jhbr2::MateBnsSolver> root_guard_bns_;
   mutable std::mutex info_mutex_;

@@ -208,6 +208,7 @@ class UCTSearcher {
 Search::Search(const jhbr5::nnue::NetworkSet* nets, const SearchConfig& config)
     : config_(config), nets_(nets), eval_cache_(config.eval_cache_mb),
       rng_(config.seed ? config.seed : std::random_device{}()) {
+  max_time_sec_.store(config_.max_time, std::memory_order_release);
   const int threads = std::max(1, config_.threads);
   searchers_.reserve(threads);
   for (int t = 0; t < threads; ++t) {
@@ -237,16 +238,41 @@ void Search::PrepareForNewGame() {
   for (auto& s : searchers_) s->ResetCaches();
 }
 
+void Search::PonderHit(const jhbr2::TimeBudget& budget,
+                       Clock::time_point hit_time) {
+  {
+    std::lock_guard<std::mutex> lock(time_mutex_);
+    config_.time_budget = budget;
+    config_.max_time = budget.mcts_time_seconds;
+    max_time_sec_.store(budget.mcts_time_seconds, std::memory_order_release);
+    timer_.Restart(hit_time);
+    playout_baseline_.store(playout_count_.load(std::memory_order_acquire),
+                            std::memory_order_release);
+    time_controller_.Reset(budget, static_cast<int>(searchers_.size()));
+    last_time_check_ms_.store(-1000000, std::memory_order_release);
+    adaptive_stop_.store(false, std::memory_order_release);
+    pondering_.store(false, std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> lk(info_mutex_);
+    last_info_ms_ = 0;
+  }
+}
+
 bool Search::IsSearchActive() const {
   if (stop_.load(std::memory_order_acquire)) return false;
-  if (adaptive_stop_.load(std::memory_order_acquire)) return false;
   if (tree_full_.load(std::memory_order_acquire)) return false;
   if (config_.max_nodes > 0 &&
       playout_count_.load(std::memory_order_acquire) >= config_.max_nodes) {
     return false;
   }
-  if (config_.max_time > 0.0f &&
-      timer_.ElapsedMs() >= static_cast<int>(config_.max_time * 1000.0f)) {
+  if (pondering_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  if (adaptive_stop_.load(std::memory_order_acquire)) return false;
+  const float max_time = max_time_sec_.load(std::memory_order_acquire);
+  if (max_time > 0.0f &&
+      timer_.ElapsedMs() >= static_cast<int>(max_time * 1000.0f)) {
     return false;
   }
   return true;
@@ -356,7 +382,9 @@ void Search::RejectRootMates() {
 jhbr2::RootSearchSnapshot Search::CaptureRootSnapshot() const {
   jhbr2::RootSearchSnapshot snapshot;
   snapshot.elapsed_ms = timer_.ElapsedMs();
-  snapshot.new_playouts = playout_count_.load(std::memory_order_acquire);
+  const int total_playouts = playout_count_.load(std::memory_order_acquire);
+  const int baseline = playout_baseline_.load(std::memory_order_acquire);
+  snapshot.new_playouts = std::max(0, total_playouts - baseline);
   if (!root_ || !root_->IsExpanded() || root_->child_num <= 0) {
     return snapshot;
   }
@@ -404,33 +432,34 @@ jhbr2::RootSearchSnapshot Search::CaptureRootSnapshot() const {
 }
 
 void Search::MaybeManageTime(bool force) {
-  if (config_.time_budget.mode == jhbr2::TimeManagementMode::kOff ||
-      !config_.time_budget.HasAdaptiveDeadline()) {
-    return;
-  }
+  if (pondering_.load(std::memory_order_acquire)) return;
 
   const int elapsed_ms = timer_.ElapsedMs();
   int previous = last_time_check_ms_.load(std::memory_order_relaxed);
   if (!force && elapsed_ms - previous < 20) return;
-  if (!last_time_check_ms_.compare_exchange_strong(
-          previous, elapsed_ms, std::memory_order_acq_rel,
-          std::memory_order_relaxed) &&
-      !force) {
+
+  std::unique_lock<std::mutex> lock(time_mutex_, std::defer_lock);
+  if (force) {
+    lock.lock();
+  } else if (!lock.try_lock()) {
     return;
   }
-  bool expected = false;
-  if (!time_check_busy_.compare_exchange_strong(
-          expected, true, std::memory_order_acq_rel,
-          std::memory_order_relaxed)) {
+
+  if (pondering_.load(std::memory_order_acquire)) return;
+  if (config_.time_budget.mode == jhbr2::TimeManagementMode::kOff ||
+      !config_.time_budget.HasAdaptiveDeadline()) {
     return;
   }
+  const int current_elapsed_ms = timer_.ElapsedMs();
+  previous = last_time_check_ms_.load(std::memory_order_relaxed);
+  if (!force && current_elapsed_ms - previous < 20) return;
+  last_time_check_ms_.store(current_elapsed_ms, std::memory_order_release);
 
   const auto decision = time_controller_.Update(CaptureRootSnapshot());
   if (config_.time_budget.mode == jhbr2::TimeManagementMode::kOn &&
       decision.should_stop) {
     adaptive_stop_.store(true, std::memory_order_release);
   }
-  time_check_busy_.store(false, std::memory_order_release);
 }
 
 unsigned Search::SelectBestChild(const uct_node_t* node) const {
@@ -446,16 +475,20 @@ SearchResult Search::Run(ShogiBoard board, uint64_t starting_pos_key,
   adaptive_stop_.store(false, std::memory_order_release);
   tree_full_.store(false, std::memory_order_release);
   playout_count_.store(0, std::memory_order_release);
+  playout_baseline_.store(0, std::memory_order_release);
   evals_.store(0, std::memory_order_release);
   expansions_.store(0, std::memory_order_release);
   pv_mate_calls_.store(0, std::memory_order_release);
   pv_mate_hits_.store(0, std::memory_order_release);
   eval_cache_.ResetStats();
-  timer_.Restart(move_start);
-  time_controller_.Reset(config_.time_budget,
-                         static_cast<int>(searchers_.size()));
-  last_time_check_ms_.store(-1000000, std::memory_order_release);
-  time_check_busy_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(time_mutex_);
+    timer_.Restart(move_start);
+    max_time_sec_.store(config_.max_time, std::memory_order_release);
+    time_controller_.Reset(config_.time_budget,
+                           static_cast<int>(searchers_.size()));
+    last_time_check_ms_.store(-1000000, std::memory_order_release);
+  }
   root_guard_cancelled_ = false;
   last_info_ms_ = 0;
   root_board_ = std::move(board);
@@ -1250,21 +1283,24 @@ SearchResult Search::BuildResult() const {
   result.pv_mate_calls = pv_mate_calls_.load(std::memory_order_acquire);
   result.pv_mate_hits = pv_mate_hits_.load(std::memory_order_acquire);
   result.cache = eval_cache_.GetStats();
-  result.time_budget = config_.time_budget;
-  result.time_decision = time_controller_.decision();
+  {
+    std::lock_guard<std::mutex> lock(time_mutex_);
+    result.time_budget = config_.time_budget;
+    result.time_decision = time_controller_.decision();
+  }
   result.root_guard_cancelled = root_guard_cancelled_;
   if (result.time_decision.reason == jhbr2::TimeStopReason::kNone) {
+    const float max_time = max_time_sec_.load(std::memory_order_acquire);
     if (tree_full_.load(std::memory_order_acquire)) {
       result.time_decision.reason = jhbr2::TimeStopReason::kTreeFull;
     } else if (config_.max_nodes > 0 && result.nodes >= config_.max_nodes) {
       result.time_decision.reason = jhbr2::TimeStopReason::kNodeLimit;
     } else if (stop_.load(std::memory_order_acquire)) {
       result.time_decision.reason = jhbr2::TimeStopReason::kExternal;
-    } else if (config_.max_time > 0.0f &&
-               timer_.ElapsedMs() >=
-                   static_cast<int>(config_.max_time * 1000.0f)) {
+    } else if (max_time > 0.0f &&
+               timer_.ElapsedMs() >= static_cast<int>(max_time * 1000.0f)) {
       result.time_decision.reason =
-          config_.time_budget.mode == jhbr2::TimeManagementMode::kOn
+          result.time_budget.mode == jhbr2::TimeManagementMode::kOn
               ? jhbr2::TimeStopReason::kLatest
               : jhbr2::TimeStopReason::kLegacyLimit;
     }

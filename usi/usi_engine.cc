@@ -74,6 +74,21 @@ ShogiBoard::RepetitionResult RootMoveRepetitionResult(
   return child.CheckRepetition(MateDfpnSolver::kRepetitionLookbackPly);
 }
 
+bool IsLegalPonderReply(const ShogiBoard& board, Move best_move,
+                        Move ponder_move) {
+  if (best_move.is_null() || ponder_move.is_null()) return false;
+  ShogiBoard next = board;
+  const auto first_legal = next.GenerateLegalMoves();
+  if (std::find(first_legal.begin(), first_legal.end(), best_move) ==
+      first_legal.end()) {
+    return false;
+  }
+  next.DoMove(best_move);
+  const auto replies = next.GenerateLegalMoves();
+  return std::find(replies.begin(), replies.end(), ponder_move) !=
+         replies.end();
+}
+
 }  // namespace
 
 // =====================================================================
@@ -159,6 +174,8 @@ USIEngine::USIEngine() {
   RegisterOptionParsers();
 }
 
+USIEngine::~USIEngine() { JoinActiveSearch(/*force_stop=*/true); }
+
 // =====================================================================
 // Main loop
 // =====================================================================
@@ -182,11 +199,18 @@ void USIEngine::Run() {
     else if (cmd == "position")   CmdPosition(parts);
     else if (cmd == "go")         CmdGo(parts);
     else if (cmd == "stop")       CmdStop();
-    else if (cmd == "quit")       break;
+    else if (cmd == "ponderhit")  CmdPonderHit();
+    else if (cmd == "quit") {
+      JoinActiveSearch(/*force_stop=*/true);
+      break;
+    }
     else if (cmd == "gameover")   CmdGameOver(parts);
     else if (cmd == "d")          CmdDebug();
     else if (cmd == "bench")      CmdBench(parts);
   }
+  // On stdin EOF without explicit quit, stop any stray ponder but let a
+  // normal search finish emitting its bestmove cleanly.
+  JoinActiveSearch(/*force_stop=*/false);
 }
 
 // =====================================================================
@@ -194,11 +218,38 @@ void USIEngine::Run() {
 // =====================================================================
 
 void USIEngine::Send(const std::string& msg) {
+  std::lock_guard<std::mutex> lock(io_mutex_);
   std::cout << msg << std::endl;
 }
 
 void USIEngine::Log(const std::string& msg) {
+  std::lock_guard<std::mutex> lock(io_mutex_);
   std::cout << "info string " << msg << std::endl;
+}
+
+void USIEngine::JoinActiveSearch(bool force_stop) {
+  if (!search_thread_.joinable()) {
+    active_go_.reset();
+    return;
+  }
+  if (active_go_) {
+    bool should_stop = force_stop;
+    {
+      std::lock_guard<std::mutex> lock(active_go_->mu);
+      if (active_go_->pondering) should_stop = true;
+      if (should_stop) {
+        active_go_->stop_requested = true;
+        active_go_->pondering = false;
+        if (active_go_->search_started) {
+          if (search_) search_->Stop();
+          if (active_go_->root_mate) active_go_->root_mate->Stop();
+        }
+      }
+    }
+    if (should_stop) active_go_->cv.notify_all();
+  }
+  search_thread_.join();
+  active_go_.reset();
 }
 
 void USIEngine::EnsureSearch() {
@@ -296,11 +347,13 @@ void USIEngine::CmdUsi() {
   Send("option name UseGoteExitBook type check default false");
   Send("option name GoteExitBookFile type string default "
        "user_book1_gote_exit.ybb");
+  Send("option name USI_Ponder type check default false");
 
   Send("usiok");
 }
 
 void USIEngine::CmdIsReady() {
+  JoinActiveSearch(/*force_stop=*/false);
   if (!nets_) {
     if (!EnsureNetworks()) {
       Send("readyok");
@@ -796,6 +849,12 @@ void USIEngine::RegisterOptionParsers() {
         return OptionSetResult::kSetAndLog;
       };
 
+  option_parsers_["usi_ponder"] =
+      [this](const std::string& /*name*/, const std::string& value) {
+        usi_ponder_ = ToLower(value) == "true" || value == "1";
+        return OptionSetResult::kSetAndLog;
+      };
+
   const auto retired_option = [this](const std::string& name,
                                      const std::string& /*value*/) {
     Log("Option " + name + " is retired and ignored");
@@ -821,6 +880,7 @@ void USIEngine::RegisterOptionParsers() {
 }
 
 void USIEngine::CmdSetOption(const std::vector<std::string>& parts) {
+  JoinActiveSearch(/*force_stop=*/false);
   std::string name, value;
   std::size_t value_marker = parts.size();
   for (std::size_t i = 1; i < parts.size(); ++i) {
@@ -865,6 +925,7 @@ void USIEngine::CmdSetOption(const std::vector<std::string>& parts) {
 }
 
 void USIEngine::CmdUsiNewGame() {
+  JoinActiveSearch(/*force_stop=*/false);
   board_.SetStartPos();
   board_.ClearHistory();
   position_start_key_ = board_.Hash();
@@ -881,6 +942,7 @@ void USIEngine::CmdUsiNewGame() {
 }
 
 void USIEngine::CmdPosition(const std::vector<std::string>& parts) {
+  JoinActiveSearch(/*force_stop=*/false);
   board_ = ShogiBoard();
   size_t idx = 1;
 
@@ -1021,19 +1083,27 @@ std::string USIEngine::FormatTimeBudgetForLog(const TimeBudget& budget,
 }
 
 USIEngine::RootMateLaunch USIEngine::LaunchRootMateSearch(
+    const ShogiBoard& search_board,
     const TimeBudget& time_budget,
     std::chrono::steady_clock::time_point move_start_time,
     dlshogi_mcts::Search* mcts_search,
-    std::mutex& watchdog_mutex,
-    std::condition_variable& watchdog_cv,
-    bool& search_done,
+    const std::shared_ptr<ActiveGoState>& active_go,
     std::atomic<bool>& watchdog_fired) {
   RootMateLaunch launch;
   launch.state =
-      std::make_shared<RootMateState>(root_mate_solver_bns_, board_);
+      std::make_shared<RootMateState>(root_mate_solver_bns_, search_board);
+  {
+    std::lock_guard<std::mutex> lock(active_go->mu);
+    active_go->root_mate = launch.state;
+  }
+
+  const bool initial_ponder = [&] {
+    std::lock_guard<std::mutex> lock(active_go->mu);
+    return active_go->pondering;
+  }();
 
   auto root_mate_deadline = MateDfpnSolver::Deadline::max();
-  if (time_budget.hard_deadline_ms > 0) {
+  if (!initial_ponder && time_budget.hard_deadline_ms > 0) {
     const int safe_deadline_ms = std::max(
         time_budget.hard_deadline_ms - kRootMateDeadlineMarginMs, 1);
     root_mate_deadline =
@@ -1071,20 +1141,32 @@ USIEngine::RootMateLaunch USIEngine::LaunchRootMateSearch(
         }
       });
 
-  // Exact watchdog: a condition-variable deadline avoids the old 0-50 ms
-  // polling/join delay. Pure node-limited searches remain uncapped.
-  if (time_budget.hard_deadline_ms > 0) {
-    const auto hard_deadline =
-        move_start_time +
-        std::chrono::milliseconds(time_budget.hard_deadline_ms);
+  // Exact watchdog: a condition-variable deadline avoids polling/join delay.
+  // While pondering, wait until ponderhit arms the real deadline (or stop/finish).
+  if (initial_ponder || time_budget.hard_deadline_ms > 0) {
     launch.watchdog_thread = std::thread(
-        [this, root_mate = launch.state, &watchdog_mutex, &watchdog_cv,
-         &search_done, &watchdog_fired, hard_deadline]() {
-          std::unique_lock<std::mutex> lock(watchdog_mutex);
-          if (!watchdog_cv.wait_until(
-                  lock, hard_deadline, [&search_done] { return search_done; })) {
+        [mcts_search, root_mate = launch.state, active_go, time_budget,
+         move_start_time, initial_ponder, &watchdog_fired]() {
+          std::unique_lock<std::mutex> lock(active_go->mu);
+          int deadline_ms = time_budget.hard_deadline_ms;
+          auto start_tp = move_start_time;
+          if (initial_ponder) {
+            active_go->cv.wait(lock, [&] {
+              return active_go->finished || active_go->stop_requested ||
+                     active_go->ponder_hit;
+            });
+            if (active_go->finished || active_go->stop_requested) return;
+            deadline_ms = active_go->real_time_budget.hard_deadline_ms;
+            start_tp = active_go->hit_time;
+          }
+          if (deadline_ms <= 0) return;
+          const auto hard_deadline =
+              start_tp + std::chrono::milliseconds(deadline_ms);
+          if (!active_go->cv.wait_until(lock, hard_deadline, [&] {
+                return active_go->finished || active_go->stop_requested;
+              })) {
             watchdog_fired.store(true, std::memory_order_release);
-            if (search_) search_->Stop();
+            mcts_search->Stop();
             root_mate->Stop();
           }
         });
@@ -1163,6 +1245,7 @@ void USIEngine::LogTimeResponse(
 }
 
 void USIEngine::SelectAndReportBestMove(
+    const ShogiBoard& search_board,
     const dlshogi_mcts::SearchResult& result,
     const RootMateState& root_mate) {
   const bool root_mate_is_mate =
@@ -1189,7 +1272,7 @@ void USIEngine::SelectAndReportBestMove(
   // regression from turning an OUTE_SENNICHITE loss into bestmove.
   if (use_mate) {
     const auto repetition =
-        RootMoveRepetitionResult(board_, root_mate.mate_move);
+        RootMoveRepetitionResult(search_board, root_mate.mate_move);
     if (repetition != ShogiBoard::RepetitionResult::kNone) {
       Log("Rejected root mate move " + root_mate.mate_move.ToString() +
           ": repetition=" + RepetitionResultName(repetition));
@@ -1213,7 +1296,12 @@ void USIEngine::SelectAndReportBestMove(
     Send("info depth 1 score mate " + std::to_string((mate_ply + 1) / 2) +
          " nodes " + std::to_string(root_mate.NodesSearched()) +
          " pv " + pv_str);
-    Send("bestmove " + root_mate.mate_move.ToString());
+    std::string bm_cmd = "bestmove " + root_mate.mate_move.ToString();
+    if (pv.size() >= 2 && pv[0] == root_mate.mate_move &&
+        IsLegalPonderReply(search_board, pv[0], pv[1])) {
+      bm_cmd += " ponder " + pv[1].ToString();
+    }
+    Send(bm_cmd);
     return;
   }
 
@@ -1242,10 +1330,16 @@ void USIEngine::SelectAndReportBestMove(
       std::max(result.time_sec, 0.0f) * 1000.0f);
   Send(FormatUSISearchInfo(usi_info));
 
-  Send("bestmove " + result.best_move.ToString());
+  std::string bm_cmd = "bestmove " + result.best_move.ToString();
+  if (result.pv.size() >= 2 && result.pv[0] == result.best_move &&
+      IsLegalPonderReply(search_board, result.best_move, result.pv[1])) {
+    bm_cmd += " ponder " + result.pv[1].ToString();
+  }
+  Send(bm_cmd);
 }
 
 void USIEngine::CmdGo(const std::vector<std::string>& parts) {
+  JoinActiveSearch(/*force_stop=*/false);
   if (std::find(parts.begin(), parts.end(), "mate") != parts.end()) {
     CmdGoMate(parts);
     return;
@@ -1265,33 +1359,41 @@ void USIEngine::CmdGo(const std::vector<std::string>& parts) {
   time_options.move_overhead_ms = move_overhead_ms_;
   time_options.max_extension_percent = time_max_extension_percent_;
   time_options.mode = time_management_mode_;
+
+  TimeBudget real_time_budget;
+  if (params.ponder) {
+    TimeControl real_tc = params.time_control;
+    real_tc.ponder = false;
+    real_time_budget = TimeManager::Compute(real_tc, time_options);
+  }
   const TimeBudget time_budget =
-      TimeManager::Compute(params.time_control, time_options);
+      params.ponder ? TimeBudget{}
+                    : TimeManager::Compute(params.time_control, time_options);
 
   if (time_debug_) {
-    Log("time_budget " + FormatTimeBudgetForLog(time_budget, false) +
+    const auto& log_budget = params.ponder ? real_time_budget : time_budget;
+    Log("time_budget " + FormatTimeBudgetForLog(log_budget, false) +
         " ply=" + std::to_string(params.time_control.game_ply) +
+        " ponder=" + (params.ponder ? "1" : "0") +
         " actual_mcts_ms=" +
-        std::to_string(static_cast<int>(time_budget.mcts_time_seconds * 1000.0f)) +
-        " hard_ms=" + std::to_string(time_budget.hard_deadline_ms));
+        std::to_string(static_cast<int>(log_budget.mcts_time_seconds * 1000.0f)) +
+        " hard_ms=" + std::to_string(log_budget.hard_deadline_ms));
   }
 
-  if (auto book_move = ProbeOpeningBook()) {
-    Send("bestmove " + *book_move);
-    return;
+  if (!params.ponder) {
+    if (auto book_move = ProbeOpeningBook()) {
+      Send("bestmove " + *book_move);
+      return;
+    }
   }
 
   // Configure the dlshogi-style MCTS search.
   search_config_.max_nodes = params.nodes_limit;
-  search_config_.max_time = time_budget.mcts_time_seconds;
+  search_config_.max_time = params.ponder ? 0.0f : time_budget.mcts_time_seconds;
   search_config_.time_budget = time_budget;
 
   // Set info callback for periodic GUI output during search.
   search_config_.info_callback = [this](const dlshogi_mcts::SearchInfo& info) {
-    // Keep free-form diagnostics before the structured record.  Some GUIs
-    // incorrectly treat `info string` as a new empty analysis record, so the
-    // last line in each update must be the complete depth/score/PV record.
-
     USISearchInfo usi_info;
     usi_info.depth = info.depth;
     usi_info.seldepth = info.depth;
@@ -1306,56 +1408,98 @@ void USIEngine::CmdGo(const std::vector<std::string>& parts) {
 
   // Persistent Search object across `go` commands and games.
   EnsureSearch();
-  // Search holds its own config snapshot — push per-move
-  // updates so max_time / max_nodes reflect THIS go command, not the
-  // first one ever issued.
   search_->SetMaxTime(search_config_.max_time);
   search_->SetMaxNodes(search_config_.max_nodes);
   search_->SetTimeBudget(time_budget);
+  search_->SetPonder(params.ponder);
 
-  std::mutex watchdog_mutex;
-  std::condition_variable watchdog_cv;
-  bool search_done = false;
-  std::atomic<bool> watchdog_fired{false};
-  auto launch = LaunchRootMateSearch(
-      time_budget, move_start_time, search_.get(),
-      watchdog_mutex, watchdog_cv, search_done, watchdog_fired);
+  auto active_go = std::make_shared<ActiveGoState>();
+  active_go->pondering = params.ponder;
+  active_go->real_time_budget = real_time_budget;
+  active_go_ = active_go;
 
-  auto result =
-      search_->Run(board_, position_start_key_, position_moves_,
-                   move_start_time,
-                   [state = launch.state] { state->Start(); });
+  // Snapshot position state for the async worker thread.
+  const ShogiBoard search_board = board_;
+  const uint64_t start_key = position_start_key_;
+  const std::vector<Move> moves = position_moves_;
+  dlshogi_mcts::Search* mcts_search = search_.get();
 
-  // MCTS is the single owner of move time. Do not grant a separate post-MCTS
-  // grace period: stop and join the mate worker as soon as MCTS returns.
-  const bool root_mate_finished_before_stop =
-      launch.state->done.load(std::memory_order_acquire);
-  const auto join_started_at = std::chrono::steady_clock::now();
-  launch.state->Stop();
-  if (launch.search_thread.joinable()) launch.search_thread.join();
-  const auto root_mate_join_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - join_started_at)
-          .count();
+  search_thread_ = std::thread([this, search_board, start_key, moves,
+                                move_start_time, time_budget, active_go,
+                                mcts_search]() {
+    std::atomic<bool> watchdog_fired{false};
+    auto launch = LaunchRootMateSearch(search_board, time_budget,
+                                       move_start_time, mcts_search, active_go,
+                                       watchdog_fired);
 
-  {
-    std::lock_guard<std::mutex> lock(watchdog_mutex);
-    search_done = true;
-  }
-  watchdog_cv.notify_all();
-  if (launch.watchdog_thread.joinable()) launch.watchdog_thread.join();
+    auto result = mcts_search->Run(
+        search_board, start_key, moves, move_start_time,
+        [active_go, mcts_search, state = launch.state] {
+          bool should_start_mate = true;
+          {
+            std::lock_guard<std::mutex> lock(active_go->mu);
+            active_go->search_started = true;
+            if (active_go->stop_requested) {
+              mcts_search->Stop();
+              should_start_mate = false;
+            } else if (active_go->ponder_hit) {
+              mcts_search->PonderHit(active_go->real_time_budget,
+                                     active_go->hit_time);
+            }
+          }
+          if (should_start_mate) {
+            state->Start();
+          } else {
+            state->Stop();
+          }
+        });
 
-  Log(std::string("tree_reused ") + (result.tree_reused ? "true" : "false") +
-      " root_visits_before " +
-      std::to_string(result.root_visits_before));
+    // MCTS is the single owner of move time: stop and join the mate worker
+    // as soon as MCTS returns (frees CPU even if waiting at the ponder gate).
+    const bool root_mate_finished_before_stop =
+        launch.state->done.load(std::memory_order_acquire);
+    const auto join_started_at = std::chrono::steady_clock::now();
+    launch.state->Stop();
+    if (launch.search_thread.joinable()) launch.search_thread.join();
+    const auto root_mate_join_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - join_started_at)
+            .count();
 
-  LogTimeResult(result);
-  LogRootMateResult(*launch.state, root_mate_finished_before_stop,
-                    watchdog_fired.load(std::memory_order_acquire),
-                    root_mate_join_ms);
-  LogTimeResponse(move_start_time, time_budget, *launch.state);
+    // Per USI specification, NEVER emit `bestmove` while still in ponder mode:
+    // if ponder search finished early (e.g. max_nodes, tree_full, proven mate,
+    // or single legal move), wait until either `ponderhit` or `stop` arrives.
+    bool was_ponder_hit = false;
+    auto effective_start_time = move_start_time;
+    TimeBudget effective_budget = time_budget;
+    {
+      std::unique_lock<std::mutex> lock(active_go->mu);
+      active_go->cv.wait(lock, [&] {
+        return !active_go->pondering || active_go->ponder_hit ||
+               active_go->stop_requested;
+      });
+      was_ponder_hit = active_go->ponder_hit;
+      if (was_ponder_hit) {
+        effective_start_time = active_go->hit_time;
+        effective_budget = active_go->real_time_budget;
+      }
+      active_go->finished = true;
+    }
+    active_go->cv.notify_all();
+    if (launch.watchdog_thread.joinable()) launch.watchdog_thread.join();
 
-  SelectAndReportBestMove(result, *launch.state);
+    Log(std::string("tree_reused ") + (result.tree_reused ? "true" : "false") +
+        " root_visits_before " +
+        std::to_string(result.root_visits_before));
+
+    LogTimeResult(result);
+    LogRootMateResult(*launch.state, root_mate_finished_before_stop,
+                      watchdog_fired.load(std::memory_order_acquire),
+                      root_mate_join_ms);
+    LogTimeResponse(effective_start_time, effective_budget, *launch.state);
+
+    SelectAndReportBestMove(search_board, result, *launch.state);
+  });
 }
 
 void USIEngine::CmdGoMate(const std::vector<std::string>& parts) {
@@ -1426,14 +1570,49 @@ void USIEngine::CmdGoMate(const std::vector<std::string>& parts) {
 }
 
 void USIEngine::CmdStop() {
-  if (search_) search_->Stop();
+  if (active_go_) {
+    {
+      std::lock_guard<std::mutex> lock(active_go_->mu);
+      active_go_->stop_requested = true;
+      active_go_->pondering = false;
+      if (active_go_->search_started) {
+        if (search_) search_->Stop();
+        if (active_go_->root_mate) active_go_->root_mate->Stop();
+      }
+    }
+    active_go_->cv.notify_all();
+  } else if (search_) {
+    search_->Stop();
+  }
+}
+
+void USIEngine::CmdPonderHit() {
+  if (!active_go_) return;
+  const auto now = std::chrono::steady_clock::now();
+  bool notified = false;
+  {
+    std::lock_guard<std::mutex> lock(active_go_->mu);
+    if (active_go_->pondering && !active_go_->ponder_hit &&
+        !active_go_->stop_requested) {
+      active_go_->ponder_hit = true;
+      active_go_->pondering = false;
+      active_go_->hit_time = now;
+      if (active_go_->search_started && search_) {
+        search_->PonderHit(active_go_->real_time_budget, now);
+      }
+      notified = true;
+    }
+  }
+  if (notified) active_go_->cv.notify_all();
 }
 
 void USIEngine::CmdGameOver(const std::vector<std::string>& parts) {
+  JoinActiveSearch(/*force_stop=*/true);
   if (parts.size() > 1) Log("Game over: " + parts[1]);
 }
 
 void USIEngine::CmdDebug() {
+  JoinActiveSearch(/*force_stop=*/false);
   Log("Position: " + board_.ToSfen());
   auto moves = board_.GenerateLegalMoves();
   Log("Legal moves: " + std::to_string(moves.size()));
@@ -1443,6 +1622,7 @@ void USIEngine::CmdDebug() {
 // expansions/s. Uses the loaded networks, or deterministic random M-profile
 // networks when none are loaded (so the command works in CI).
 void USIEngine::CmdBench(const std::vector<std::string>& parts) {
+  JoinActiveSearch(/*force_stop=*/false);
   static const char* kBenchSfens[] = {
       "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
       "lnsgkgsnl/1r5b1/p1pppp1pp/1p4p2/9/2P4P1/PP1PPPP1P/1B5R1/LNSGKGSNL b - 1",

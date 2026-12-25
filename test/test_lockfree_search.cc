@@ -402,6 +402,51 @@ void TestBatchedLeafSearch() {
             rm.score_cp > 3000);
 }
 
+void TestPonderHitPreservesVisits() {
+  ShogiBoard start;
+  start.SetStartPos();
+
+  SearchConfig config = BaseConfig(2);
+  config.max_nodes = 10000000;
+  Search search(&g_nets, config);
+  search.SetPonder(true);
+
+  std::atomic<bool> started{false};
+  SearchResult result;
+  std::thread worker([&] {
+    result = search.Run(start, start.Hash(), {}, Search::Clock::now(),
+                        [&] { started.store(true, std::memory_order_release); });
+  });
+
+  while (!started.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  // Ponder for 150ms, then send PonderHit with an 80ms real budget.
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+  jhbr2::TimeBudget budget;
+  budget.mode = jhbr2::TimeManagementMode::kOn;
+  budget.earliest_stop_ms = 80;
+  budget.target_stop_ms = 80;
+  budget.latest_search_ms = 80;
+  budget.response_deadline_ms = 200;
+  budget.root_guard_deadline_ms = 200;
+  budget.mcts_time_seconds = 0.08f;
+  const auto hit_tp = Search::Clock::now();
+  search.PonderHit(budget, hit_tp);
+  worker.join();
+  const auto post_hit_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          Search::Clock::now() - hit_tp)
+          .count();
+
+  Check("ponderhit returns legal move",
+        !result.best_move.is_null() && IsLegalMove(start, result.best_move));
+  Check("ponderhit preserves accumulated ponder visits", result.nodes > 200);
+  Check("ponderhit stops on real post-hit budget",
+        post_hit_ms >= 50 && post_hit_ms < 600);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -428,6 +473,7 @@ int main(int argc, char** argv) {
   TestStartedHookKeepsEarlyStop();
   TestRootMateWorkerStopsMcts();
   TestPvMateSearch();
+  TestPonderHitPreservesVisits();
   std::remove(vpath.c_str());
   std::remove(ppath.c_str());
   std::printf("\n=== MCTS search (NNUE): %d failed ===\n", failures);

@@ -382,3 +382,7 @@ add_test(NAME mate1 COMMAND test_mate1 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_
 add_test(NAME datagen_smoke
   COMMAND sh -c "$<TARGET_FILE:make_random_net> value ${CMAKE_BINARY_DIR}/dg_value.nn --l1 256 && $<TARGET_FILE:make_random_net> policy ${CMAKE_BINARY_DIR}/dg_policy.nn --l1 512 && $<TARGET_FILE:jhbr5> datagen --value ${CMAKE_BINARY_DIR}/dg_value.nn --policy ${CMAKE_BINARY_DIR}/dg_policy.nn --out ${CMAKE_BINARY_DIR}/dg_smoke.rec --games 4 --threads 2 --nodes 100 --max-ply 60 --seed 1 && $<TARGET_FILE:test_record_io> ${CMAKE_BINARY_DIR}")
 add_test(NAME usi_bench COMMAND sh -c "printf 'bench 2000 2\\nquit\\n' | $<TARGET_FILE:jhbr5>")
+if(Python3_Interpreter_FOUND)
+  add_test(NAME usi_ponder
+    COMMAND sh -c "$<TARGET_FILE:make_random_net> value ${CMAKE_BINARY_DIR}/ponder_value.nn --l1 256 && $<TARGET_FILE:make_random_net> policy ${CMAKE_BINARY_DIR}/ponder_policy.nn --l1 512 && ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_usi_ponder.py $<TARGET_FILE:jhbr5> ${CMAKE_BINARY_DIR}/ponder_value.nn ${CMAKE_BINARY_DIR}/ponder_policy.nn")
+endif()
