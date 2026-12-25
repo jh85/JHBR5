@@ -317,6 +317,9 @@ void USIEngine::CmdUsi() {
   Send("option name InfoIntervalMs type spin default 1000 min 100 max 10000");
   Send("option name LeafMateMode type combo default shallow var off var shallow");
   Send("option name LeafMateDepth type spin default 1 min 0 max 7");
+  Send("option name LeafQDepth type spin default 0 min 0 max 4");
+  Send("option name LeafQSeeThreshold type spin default 180 min 0 max 2000");
+  Send("option name LeafQMaxBranch type spin default 2 min 1 max 8");
   Send("option name WinningLeafMateDepth type spin default 0 min 0 max 7");
   Send("option name WinningLeafMateQ type string default 0.90");
   Send("option name PvMateNodes type spin default 0 min 0 max 100000");
@@ -632,6 +635,13 @@ void USIEngine::RegisterOptionParsers() {
         reset_search();
         return OptionSetResult::kSetAndLog;
       };
+
+  option_parsers_["leafqdepth"] =
+      int_option(&dlshogi_mcts::SearchConfig::leaf_q_depth, 0, 4);
+  option_parsers_["leafqseethreshold"] =
+      int_option(&dlshogi_mcts::SearchConfig::leaf_q_see_threshold, 0, 2000);
+  option_parsers_["leafqmaxbranch"] =
+      int_option(&dlshogi_mcts::SearchConfig::leaf_q_max_branch, 1, 8);
 
   option_parsers_["winningleafmatedepth"] =
       [this, reset_search](const std::string& /*name*/,
@@ -1314,8 +1324,13 @@ void USIEngine::SelectAndReportBestMove(
   if (result.cache.capacity > 0) {
     Log(FormatEvalCacheStats(result.cache));
   }
-  Log("evals " + std::to_string(result.evals) + " expansions " +
-      std::to_string(result.expansions));
+  std::string eval_line = "evals " + std::to_string(result.evals) +
+                          " expansions " + std::to_string(result.expansions);
+  if (search_config_.leaf_q_depth > 0) {
+    eval_line += " q_triggers " + std::to_string(result.q_triggers) +
+                 " q_evals " + std::to_string(result.q_evals);
+  }
+  Log(eval_line);
 
   USISearchInfo usi_info;
   usi_info.pv = result.pv;
@@ -1668,6 +1683,7 @@ void USIEngine::CmdBench(const std::vector<std::string>& parts) {
   dlshogi_mcts::Search search(nets_.get(), config);
 
   std::uint64_t total_nodes = 0, total_evals = 0, total_expansions = 0, total_hits = 0;
+  std::uint64_t total_q_triggers = 0, total_q_evals = 0;
   const auto t0 = std::chrono::steady_clock::now();
   int index = 0;
   for (const char* sfen : kBenchSfens) {
@@ -1679,6 +1695,8 @@ void USIEngine::CmdBench(const std::vector<std::string>& parts) {
     total_evals += result.evals;
     total_expansions += result.expansions;
     total_hits += result.cache.hits;
+    total_q_triggers += result.q_triggers;
+    total_q_evals += result.q_evals;
     Log("bench " + std::to_string(++index) + " nodes " + std::to_string(result.nodes) +
         " nps " + std::to_string(static_cast<int>(result.nps)) + " bestmove " +
         result.best_move.ToString() + " cp " + std::to_string(result.score_cp));
@@ -1689,8 +1707,25 @@ void USIEngine::CmdBench(const std::vector<std::string>& parts) {
   out << "bench threads " << threads << " nodes " << total_nodes << " time_ms "
       << static_cast<int>(secs * 1000.0) << " nps " << static_cast<int>(total_nodes / secs)
       << " evals/s " << static_cast<int>(total_evals / secs) << " expansions/s "
-      << static_cast<int>(total_expansions / secs) << " cache_hits " << total_hits
-      << (nets_are_random_ ? " (random nets)" : "");
+      << static_cast<int>(total_expansions / secs) << " cache_hits " << total_hits;
+  if (config.leaf_q_depth > 0) {
+    const std::uint64_t leaf_evals =
+        total_evals >= total_q_evals ? (total_evals - total_q_evals) : 0;
+    const double trig_pct =
+        leaf_evals > 0
+            ? 100.0 * static_cast<double>(total_q_triggers) /
+                  static_cast<double>(leaf_evals)
+            : 0.0;
+    const double extra_per_leaf =
+        leaf_evals > 0
+            ? static_cast<double>(total_q_evals) /
+                  static_cast<double>(leaf_evals)
+            : 0.0;
+    out << " q_triggers " << total_q_triggers << " q_evals " << total_q_evals
+        << " q_trigger_rate " << std::fixed << std::setprecision(1) << trig_pct
+        << "% q_extra/leaf " << std::setprecision(3) << extra_per_leaf;
+  }
+  out << (nets_are_random_ ? " (random nets)" : "");
   Log(out.str());
   Send("bench nodes " + std::to_string(total_nodes) + " nps " +
        std::to_string(static_cast<int>(total_nodes / secs)));

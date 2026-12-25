@@ -69,6 +69,11 @@ struct SearchConfig {
   int eval_batch_size = 1;
   int max_moves_to_draw = 100000;
   int leaf_mate_depth = 1;
+  // Shallow leaf quiescence search for hanging-piece/tactical captures at
+  // fresh leaves (eval_batch_size == 1). 0 = disabled.
+  int leaf_q_depth = 0;
+  int leaf_q_see_threshold = 180;
+  int leaf_q_max_branch = 2;
   // Selective deeper leaf mate search when a fresh leaf evaluates heavily
   // winning (raw Q >= winning_leaf_mate_q). 0 = disabled.
   int winning_leaf_mate_depth = 0;
@@ -148,6 +153,8 @@ struct SearchResult {
   std::vector<lczero::Move> pv;
   uint64_t evals = 0;
   uint64_t expansions = 0;
+  uint64_t q_triggers = 0;
+  uint64_t q_evals = 0;
   uint64_t pv_mate_calls = 0;
   uint64_t pv_mate_hits = 0;
   // Root children (move, completed visits) in child order, and the best
@@ -244,6 +251,8 @@ class Search {
   std::atomic<int> playout_baseline_{0};
   alignas(64) std::atomic<uint64_t> evals_{0};
   std::atomic<uint64_t> expansions_{0};
+  std::atomic<uint64_t> q_triggers_{0};
+  std::atomic<uint64_t> q_evals_{0};
   std::atomic<uint64_t> pv_mate_calls_{0};
   std::atomic<uint64_t> pv_mate_hits_{0};
   Timer timer_;

@@ -184,11 +184,13 @@ class UCTSearcher {
                           PendingLeaf* pending = nullptr,
                           PendingExpand* pending_expand = nullptr);
   unsigned SelectMaxUcbChild(child_node_t* parent, uct_node_t* current);
+  std::pair<float, float> WdlToRawQAndMlh(jhbr5::nnue::Wdl wdl) const;
   float PostprocessLeafValue(const ShogiBoard& board, float raw_q,
                              float mlh_slot, float* raw_q_out) const;
   float FinalizeLeafWdl(const ShogiBoard& board, uint64_t key,
                         jhbr5::nnue::Wdl wdl, float* raw_q_out);
-  float EvaluateLeaf(const ShogiBoard& board, float* raw_q_out = nullptr);
+  float LeafQSearch(ShogiBoard& board, int depth_left, float alpha, float beta);
+  float EvaluateLeaf(ShogiBoard& board, float* raw_q_out = nullptr);
   void UpdateButterfly(const visitor_t& visitor, float leaf_edge_value);
 
   Search* owner_;
@@ -198,6 +200,8 @@ class UCTSearcher {
   std::unique_ptr<jhbr2::MateBnsSolver> pv_mate_bns_;
   uint64_t local_evals_ = 0;
   uint64_t local_expansions_ = 0;
+  uint64_t local_q_triggers_ = 0;
+  uint64_t local_q_evals_ = 0;
   std::thread handle_;
 };
 
@@ -478,6 +482,8 @@ SearchResult Search::Run(ShogiBoard board, uint64_t starting_pos_key,
   playout_baseline_.store(0, std::memory_order_release);
   evals_.store(0, std::memory_order_release);
   expansions_.store(0, std::memory_order_release);
+  q_triggers_.store(0, std::memory_order_release);
+  q_evals_.store(0, std::memory_order_release);
   pv_mate_calls_.store(0, std::memory_order_release);
   pv_mate_hits_.store(0, std::memory_order_release);
   eval_cache_.ResetStats();
@@ -622,8 +628,8 @@ float UCTSearcher::PostprocessLeafValue(const ShogiBoard& board, float raw_q,
                             cfg.score_utility_scale);
 }
 
-float UCTSearcher::FinalizeLeafWdl(const ShogiBoard& board, uint64_t key,
-                                   jhbr5::nnue::Wdl wdl, float* raw_q_out) {
+std::pair<float, float> UCTSearcher::WdlToRawQAndMlh(
+    jhbr5::nnue::Wdl wdl) const {
   const auto& cfg = owner_->config_;
   if (cfg.draw_scale != 0.0f || cfg.draw_quadratic != 0.0f) {
     // Monty "sharpness": inflate the draw share (MONTY_NOTES.md 2.4).
@@ -640,11 +646,60 @@ float UCTSearcher::FinalizeLeafWdl(const ShogiBoard& board, uint64_t key,
   const float mlh_slot = wdl.moves_left >= 0.0f
                              ? std::clamp(wdl.moves_left / 250.0f, 0.0f, 0.999f)
                              : 1.0f;
+  return {raw_q, mlh_slot};
+}
+
+float UCTSearcher::FinalizeLeafWdl(const ShogiBoard& board, uint64_t key,
+                                   jhbr5::nnue::Wdl wdl, float* raw_q_out) {
+  const auto [raw_q, mlh_slot] = WdlToRawQAndMlh(wdl);
   owner_->eval_cache_.Store(key, raw_q, mlh_slot);
   return PostprocessLeafValue(board, raw_q, mlh_slot, raw_q_out);
 }
 
-float UCTSearcher::EvaluateLeaf(const ShogiBoard& board, float* raw_q_out) {
+float UCTSearcher::LeafQSearch(ShogiBoard& board, int depth_left, float alpha,
+                               float beta) {
+  static constexpr uint64_t kStaticEvalSalt = UINT64_C(0x9E3779B97F4A7C15);
+
+  float stand_pat = 0.5f;
+  float unused_mlh = 1.0f;
+  const uint64_t static_key = board.Hash() ^ kStaticEvalSalt;
+  if (!owner_->eval_cache_.Probe(static_key, &stand_pat, &unused_mlh)) {
+    const jhbr5::nnue::Wdl wdl = evaluator_.Evaluate(board);
+    ++local_evals_;
+    ++local_q_evals_;
+    stand_pat = WdlToRawQAndMlh(wdl).first;
+    owner_->eval_cache_.Store(static_key, stand_pat, 1.0f);
+  }
+
+  if (stand_pat >= beta) return beta;
+  if (stand_pat > alpha) alpha = stand_pat;
+  if (depth_left <= 0) return alpha;
+
+  const auto& cfg = owner_->config_;
+  Move caps[8];
+  const int max_b = std::clamp(cfg.leaf_q_max_branch, 1, 8);
+  // At recursive recapture plies (q_ply >= 1), allow all non-losing recaptures
+  // (SEE >= 0) so the defender can always recapture a lower-value attacker.
+  const int n = board.GenerateWinningCaptures(/*see_threshold=*/0, max_b, caps);
+  for (int i = 0; i < n; ++i) {
+    const auto undo = board.DoMove(caps[i]);
+    float child_q;
+    if (board.InCheck() && !board.HasLegalEvasion()) {
+      // Capture delivered checkmate; opponent to move loses.
+      child_q = 0.0005f;
+    } else {
+      child_q = LeafQSearch(board, depth_left - 1, 1.0f - beta, 1.0f - alpha);
+    }
+    board.UndoMove(caps[i], undo);
+    const float score = 1.0f - child_q;
+    if (score >= beta) return beta;
+    if (score > alpha) alpha = score;
+    if (alpha >= 0.9995f) return alpha;
+  }
+  return alpha;
+}
+
+float UCTSearcher::EvaluateLeaf(ShogiBoard& board, float* raw_q_out) {
   float raw_q = 0.5f;
   float mlh_slot = 1.0f;  // 1.0f sentinel == no MLH head in net
   const uint64_t key = board.Hash();
@@ -653,7 +708,41 @@ float UCTSearcher::EvaluateLeaf(const ShogiBoard& board, float* raw_q_out) {
   }
   const jhbr5::nnue::Wdl wdl = evaluator_.Evaluate(board);
   ++local_evals_;
-  return FinalizeLeafWdl(board, key, wdl, raw_q_out);
+
+  const auto& cfg = owner_->config_;
+  if (cfg.leaf_q_depth <= 0) {
+    return FinalizeLeafWdl(board, key, wdl, raw_q_out);
+  }
+
+  const auto [stand_pat, leaf_mlh] = WdlToRawQAndMlh(wdl);
+  Move caps[8];
+  const int max_b = std::clamp(cfg.leaf_q_max_branch, 1, 8);
+  const int n =
+      board.GenerateWinningCaptures(cfg.leaf_q_see_threshold, max_b, caps);
+  if (n == 0) {
+    owner_->eval_cache_.Store(key, stand_pat, leaf_mlh);
+    return PostprocessLeafValue(board, stand_pat, leaf_mlh, raw_q_out);
+  }
+
+  ++local_q_triggers_;
+  float alpha = stand_pat;
+  constexpr float beta = 1.0f;
+  for (int i = 0; i < n; ++i) {
+    const auto undo = board.DoMove(caps[i]);
+    float child_q;
+    if (board.InCheck() && !board.HasLegalEvasion()) {
+      child_q = 0.0005f;
+    } else {
+      child_q =
+          LeafQSearch(board, cfg.leaf_q_depth - 1, 1.0f - beta, 1.0f - alpha);
+    }
+    board.UndoMove(caps[i], undo);
+    const float score = 1.0f - child_q;
+    if (score > alpha) alpha = score;
+    if (alpha >= 0.9995f) break;
+  }
+  owner_->eval_cache_.Store(key, alpha, leaf_mlh);
+  return PostprocessLeafValue(board, alpha, leaf_mlh, raw_q_out);
 }
 
 void UCTSearcher::ComputePriors(const ShogiBoard& board, uct_node_t* node,
@@ -926,6 +1015,8 @@ void UCTSearcher::ParallelUctSearch() {
   int iterations = 0;
   local_evals_ = 0;
   local_expansions_ = 0;
+  local_q_triggers_ = 0;
+  local_q_evals_ = 0;
 
   auto flush_stats = [&]() {
     if (local_playouts > 0) {
@@ -941,6 +1032,15 @@ void UCTSearcher::ParallelUctSearch() {
       owner_->expansions_.fetch_add(local_expansions_,
                                     std::memory_order_relaxed);
       local_expansions_ = 0;
+    }
+    if (local_q_triggers_ > 0) {
+      owner_->q_triggers_.fetch_add(local_q_triggers_,
+                                    std::memory_order_relaxed);
+      local_q_triggers_ = 0;
+    }
+    if (local_q_evals_ > 0) {
+      owner_->q_evals_.fetch_add(local_q_evals_, std::memory_order_relaxed);
+      local_q_evals_ = 0;
     }
   };
 
@@ -1280,6 +1380,8 @@ SearchResult Search::BuildResult() const {
   result.nps = result.time_sec > 0.001f ? result.nodes / result.time_sec : 0.0f;
   result.evals = evals_.load(std::memory_order_acquire);
   result.expansions = expansions_.load(std::memory_order_acquire);
+  result.q_triggers = q_triggers_.load(std::memory_order_acquire);
+  result.q_evals = q_evals_.load(std::memory_order_acquire);
   result.pv_mate_calls = pv_mate_calls_.load(std::memory_order_acquire);
   result.pv_mate_hits = pv_mate_hits_.load(std::memory_order_acquire);
   result.cache = eval_cache_.GetStats();

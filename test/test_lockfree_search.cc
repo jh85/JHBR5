@@ -447,6 +447,122 @@ void TestPonderHitPreservesVisits() {
         post_hit_ms >= 50 && post_hit_ms < 600);
 }
 
+void TestLeafQSearch() {
+  // 1) Quiet position (two bare kings): LeafQDepth=2 triggers 0 times and
+  //    produces bit-for-bit identical search output to LeafQDepth=0 on 1T.
+  {
+    ShogiBoard quiet;
+    Check("leaf-q quiet pos parses", quiet.SetFromSfen("k8/9/9/9/9/9/9/9/8K b - 1"));
+    const uint64_t hash_before = quiet.Hash();
+    const std::string sfen_before = quiet.ToSfen();
+
+    SearchConfig base_cfg = BaseConfig(1);
+    base_cfg.max_nodes = 150;
+    base_cfg.leaf_q_depth = 0;
+    Search base_s(&g_nets, base_cfg);
+    const SearchResult r_base = base_s.Run(quiet, quiet.Hash(), {});
+
+    SearchConfig q_cfg = base_cfg;
+    q_cfg.leaf_q_depth = 2;
+    q_cfg.leaf_q_see_threshold = 180;
+    q_cfg.leaf_q_max_branch = 2;
+    Search q_s(&g_nets, q_cfg);
+    const SearchResult r_q = q_s.Run(quiet, quiet.Hash(), {});
+
+    Check("leaf-q quiet triggers 0 times", r_q.q_triggers == 0 && r_q.q_evals == 0);
+    Check("leaf-q quiet matches baseline",
+          r_q.best_move == r_base.best_move && r_q.score_cp == r_base.score_cp &&
+              r_q.pv == r_base.pv);
+    Check("leaf-q quiet preserves board state",
+          quiet.Hash() == hash_before && quiet.ToSfen() == sfen_before);
+  }
+
+  // 2) Hanging major piece: LeafQSearch triggers, runs extra evals, shifts Q,
+  //    and leaves board state intact.
+  {
+    ShogiBoard hang;
+    Check("leaf-q hanging pos parses",
+          hang.SetFromSfen("4k4/9/9/9/2r3g2/9/9/9/2R3G1K b - 1"));
+    const uint64_t hash_before = hang.Hash();
+    const std::string sfen_before = hang.ToSfen();
+
+    SearchConfig base_cfg = BaseConfig(1);
+    base_cfg.max_nodes = 200;
+    base_cfg.leaf_q_depth = 0;
+    Search base_s(&g_nets, base_cfg);
+    const SearchResult r_base = base_s.Run(hang, hang.Hash(), {});
+
+    SearchConfig q_cfg = base_cfg;
+    q_cfg.leaf_q_depth = 1;
+    q_cfg.leaf_q_see_threshold = 180;
+    q_cfg.leaf_q_max_branch = 2;
+    Search q_s(&g_nets, q_cfg);
+    const SearchResult r_q = q_s.Run(hang, hang.Hash(), {});
+
+    Check("leaf-q hanging triggers and evaluates",
+          r_q.q_triggers > 0 && r_q.q_evals > 0);
+    Check("leaf-q hanging shifts root Q",
+          r_q.root_q != r_base.root_q || r_q.score_cp != r_base.score_cp);
+    Check("leaf-q hanging returns legal move",
+          !r_q.best_move.is_null() && IsLegalMove(hang, r_q.best_move));
+    Check("leaf-q hanging preserves board state",
+          hang.Hash() == hash_before && hang.ToSfen() == sfen_before);
+  }
+
+  // 3) Depth-2 recapture resolution: White Pawn on 5d attacks Black Silver on
+  //    5e defended by Black Gold on 5f (SEE = 495 - 90 = +405 >= 180).
+  //    Depth 1 stops after PxS; Depth 2 searches Black's GxP recapture (SEE >= 0).
+  {
+    ShogiBoard recap;
+    Check("leaf-q recapture pos parses",
+          recap.SetFromSfen("4k4/9/9/4p4/4S4/4G4/9/9/8K b - 1"));
+    SearchConfig d1_cfg = BaseConfig(1);
+    d1_cfg.max_nodes = 150;
+    d1_cfg.leaf_q_depth = 1;
+    d1_cfg.leaf_q_see_threshold = 180;
+    d1_cfg.leaf_q_max_branch = 2;
+    Search d1_s(&g_nets, d1_cfg);
+    const SearchResult r_d1 = d1_s.Run(recap, recap.Hash(), {});
+
+    SearchConfig d2_cfg = d1_cfg;
+    d2_cfg.leaf_q_depth = 2;
+    Search d2_s(&g_nets, d2_cfg);
+    const SearchResult r_d2 = d2_s.Run(recap, recap.Hash(), {});
+
+    Check("leaf-q depth-2 executes recapture evals beyond depth-1",
+          r_d1.q_triggers > 0 && r_d2.q_triggers > 0 &&
+              r_d2.q_evals > r_d1.q_evals);
+    Check("leaf-q depth-2 changes eval vs naive depth-1",
+          r_d2.root_q != r_d1.root_q || r_d2.score_cp != r_d1.score_cp);
+    Check("leaf-q depth-2 returns legal move",
+          !r_d2.best_move.is_null() && IsLegalMove(recap, r_d2.best_move));
+  }
+
+  // 4) Capture delivering checkmate: Black King 5i surrounded by own pieces
+  //    (4i,6i Lances; 4h,6h Pawns; 5h Gold), attacked by White Gold 5g backed
+  //    by White Rook 5e. Any quiet Black move lets White play 5g5h# (SEE +540).
+  //    With leaf_mate_depth=0 and root_mate_depth=0, LeafQDepth=1 detects the
+  //    capture checkmate at depth-1 leaves and plays 5h5g to survive.
+  {
+    ShogiBoard cap_mate;
+    Check("leaf-q capture-mate pos parses",
+          cap_mate.SetFromSfen("4k4/9/9/9/4r4/9/P3g4/3PGP3/3LKL3 b - 1"));
+    SearchConfig q_cfg = BaseConfig(1);
+    q_cfg.max_nodes = 400;
+    q_cfg.leaf_mate_depth = 0;
+    q_cfg.root_mate_depth = 0;
+    q_cfg.leaf_q_depth = 1;
+    q_cfg.leaf_q_see_threshold = 180;
+    q_cfg.leaf_q_max_branch = 2;
+    Search q_s(&g_nets, q_cfg);
+    const SearchResult r_q = q_s.Run(cap_mate, cap_mate.Hash(), {});
+
+    Check("leaf-q capture-mate triggers", r_q.q_triggers > 0);
+    Check("leaf-q capture-mate avoids blunder and plays 5h5g",
+          !r_q.best_move.is_null() && r_q.best_move.ToString() == "5h5g");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -474,6 +590,7 @@ int main(int argc, char** argv) {
   TestRootMateWorkerStopsMcts();
   TestPvMateSearch();
   TestPonderHitPreservesVisits();
+  TestLeafQSearch();
   std::remove(vpath.c_str());
   std::remove(ppath.c_str());
   std::printf("\n=== MCTS search (NNUE): %d failed ===\n", failures);

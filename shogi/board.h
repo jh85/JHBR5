@@ -139,6 +139,14 @@ class ShogiBoard {
   // for the side to move? Implemented in nnue/see.cc.
   bool SeeGe(Move m, int threshold) const;
 
+  // Fast bitboard-only capture generator for shallow leaf quiescence search.
+  // Returns up to `max_branch` (capped at 8) legal captures passing
+  // SeeGe(m, see_threshold), sorted best-first by MVV-LVA, without calling
+  // GenerateLegalMoves(). Returns 0 immediately if the side to move is in
+  // check. Implemented in nnue/see.cc.
+  int GenerateWinningCaptures(int see_threshold, int max_branch,
+                              Move* out) const;
+
   // --- Pin detection ---
 
   // Compute bitboard of pieces pinned to the king of the given color.
