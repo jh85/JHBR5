@@ -225,6 +225,10 @@ void Search::PrepareForNewGame() {
   for (auto& s : searchers_) s->Join();
   root_ = nullptr;
   tree_.DeallocateTree();
+  const int helpers =
+      std::clamp(static_cast<int>(searchers_.size()) / 2, 1, 8);
+  TreeMemory::ReclaimGC(0, 2000, helpers);
+  TreeMemory::FlushThreadDelta();
   tree_reused_ = false;
   root_visits_before_ = 0;
   playout_count_.store(0, std::memory_order_release);
@@ -460,25 +464,63 @@ SearchResult Search::Run(ShogiBoard board, uint64_t starting_pos_key,
   root_visits_before_ =
       std::max(0, root_->move_count.load(std::memory_order_acquire));
 
-  // If the previous search filled TreeMemoryMB and ResetToPosition() just
-  // queued discarded subtrees for async deletion, reclaim them in parallel
-  // before launching workers so the new move does not immediately abort with
-  // reason=tree_full while garbage is still draining.
+  // Prevent short tree_full aborts when live tree memory approaches
+  // TreeMemoryMB:
+  //   1) Drain any pending async GC subtrees in parallel.
+  //   2) If live reused-subtree occupancy still exceeds 80% of TreeMemoryMB,
+  //      prune low-visit fringe subtrees (visits <= 1, 2, 4) to reclaim memory
+  //      down to 55% while preserving the deep PV spine and mid-tree nodes.
+  //   3) If occupancy still exceeds 80% after pruning, fall back to starting a
+  //      fresh tree so the search has full memory headroom.
   const size_t tree_limit_bytes = config_.tree_memory_mb * 1024 * 1024;
-  if (tree_limit_bytes > 0 && TreeMemory::HasPendingGC()) {
+  if (tree_limit_bytes > 0) {
+    const size_t high_water_bytes = tree_limit_bytes * 80 / 100;
+    const size_t target_bytes = tree_limit_bytes * 55 / 100;
+    int max_wait_ms = 1000;
+    if (config_.time_budget.response_deadline_ms > 0) {
+      max_wait_ms = std::min(
+          max_wait_ms,
+          std::max(50, config_.time_budget.response_deadline_ms / 8));
+    }
+    const int helpers =
+        std::clamp(static_cast<int>(searchers_.size()) / 2, 1, 8);
+    const auto reclaim_deadline =
+        Clock::now() + std::chrono::milliseconds(max_wait_ms);
+
     TreeMemory::FlushThreadDelta();
-    const ptrdiff_t used = static_cast<ptrdiff_t>(
-        TreeMemory::Bytes().load(std::memory_order_relaxed));
-    if (used > static_cast<ptrdiff_t>(tree_limit_bytes * 3 / 4)) {
-      int max_wait_ms = 2000;
-      if (config_.time_budget.response_deadline_ms > 0) {
-        max_wait_ms = std::min(
-            max_wait_ms,
-            std::max(50, config_.time_budget.response_deadline_ms / 4));
+    auto live_bytes = []() -> size_t {
+      const ptrdiff_t b = static_cast<ptrdiff_t>(
+          TreeMemory::Bytes().load(std::memory_order_relaxed));
+      return b > 0 ? static_cast<size_t>(b) : 0;
+    };
+
+    if (TreeMemory::HasPendingGC() && live_bytes() > high_water_bytes) {
+      TreeMemory::ReclaimGC(target_bytes, max_wait_ms, helpers);
+    }
+
+    if (tree_reused_ && root_ && root_->IsExpanded() &&
+        live_bytes() > high_water_bytes) {
+      static constexpr int kPruneThresholds[] = {1, 2, 4};
+      for (int thresh : kPruneThresholds) {
+        if (live_bytes() <= target_bytes) break;
+        if (Clock::now() >= reclaim_deadline) break;
+        PruneSubtreesByVisits(root_, thresh, helpers);
       }
-      const int helpers =
-          std::clamp(static_cast<int>(searchers_.size()) / 2, 1, 8);
-      TreeMemory::ReclaimGC(tree_limit_bytes / 2, max_wait_ms, helpers);
+    }
+
+    if (tree_reused_ && live_bytes() > high_water_bytes) {
+      tree_.DeallocateTree();
+      tree_.ResetToPosition(starting_pos_key, moves);
+      root_ = tree_.GetCurrentHead();
+      tree_reused_ = false;
+      root_visits_before_ = 0;
+      const int remaining_ms = static_cast<int>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              reclaim_deadline - Clock::now())
+              .count());
+      if (remaining_ms > 0) {
+        TreeMemory::ReclaimGC(target_bytes, remaining_ms, helpers);
+      }
     }
   }
 

@@ -118,6 +118,15 @@ struct TreeMemory {
                         int max_helpers = 4);
 };
 
+// Recursively detach child subtrees under `root` whose edge visit count is
+// <= `max_visits` (excluding proven win/loss/draw edges), freeing them
+// synchronously (in parallel when `max_helpers > 1`). Parent edge statistics
+// (`move_count`, `win`, `nnrate`, `flags`) remain intact so PUCT/LCB state on
+// kept nodes is preserved while freeing the low-visit fringe.
+// Returns the number of detached subtrees.
+size_t PruneSubtreesByVisits(uct_node_t* root, int max_visits,
+                             int max_helpers = 4);
+
 // Node state machine (docs/DESIGN.md §7.2):
 //   kFresh       never visited
 //   kEvaluating  temporarily claimed by a worker for batched value evaluation

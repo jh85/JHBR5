@@ -419,6 +419,68 @@ int main() {
                static_cast<int>(TimeStopReason::kLatest));
   }
 
+  std::cout << "\n=== Fischer (300-2F) vs Floodgate (600-10F) vs Byoyomi ===\n";
+
+  {
+    // ShogiZone hayazashi-300-2F: 300s main + 2s inc, no byoyomi.
+    // Equal-time 15s+0.1s SPRTs confirmed PhaseDivisor(ply)=14..40 beats
+    // slower middlegame divisors (+32.7 to +54.7 Elo) due to MCTS tree reuse.
+    TimeOptions opts;
+    opts.mode = TimeManagementMode::kOn;
+    opts.move_overhead_ms = 550;
+    opts.max_extension_percent = 150;
+
+    TimeControl c;
+    c.has_main_time = true;
+    c.main_time_ms = 300000;
+    c.increment_ms = 2000;
+    c.game_ply = 0;
+    const auto b0 = TimeManager::Compute(c, opts);
+    // 300000 / 40 + 0.8 * 2000 = 7500 + 1600 = 9100 ms
+    CheckEqual("300-2F ply 0 target", b0.target_stop_ms, 9100);
+    CheckEqual("300-2F respects configured 150% extension", b0.latest_search_ms,
+               static_cast<int>(static_cast<int64_t>(b0.target_stop_ms) * 150 / 100));
+
+    c.main_time_ms = 200000;
+    c.game_ply = 50;
+    const auto b50 = TimeManager::Compute(c, opts);
+    // 200000 / 14 + 1600 = 15886 ms
+    CheckEqual("300-2F ply 50 target", b50.target_stop_ms, 15886);
+  }
+
+  {
+    // Floodgate 600-10F (increment >= 8000): must keep original PhaseDivisor(40)=14.
+    TimeOptions opts;
+    opts.mode = TimeManagementMode::kOn;
+    opts.move_overhead_ms = 100;
+    opts.max_extension_percent = 175;
+
+    TimeControl fg;
+    fg.has_main_time = true;
+    fg.main_time_ms = 600000;
+    fg.increment_ms = 10000;
+    fg.game_ply = 40;
+    const auto b = TimeManager::Compute(fg, opts);
+    // 600000 / 14 + 0.8 * 10000 = 42857 + 8000 = 50857 ms
+    CheckEqual("Floodgate 600-10F keeps PhaseDivisor=14", b.target_stop_ms,
+               50857);
+    CheckEqual("Floodgate 600-10F keeps 175% extension", b.latest_search_ms,
+               static_cast<int>(static_cast<int64_t>(b.target_stop_ms) * 175 / 100));
+  }
+
+  {
+    // Pure byoyomi (10s): must remain untouched.
+    TimeOptions opts;
+    opts.mode = TimeManagementMode::kOn;
+    opts.move_overhead_ms = 100;
+
+    TimeControl byo;
+    byo.byoyomi_ms = 10000;
+    const auto b = TimeManager::Compute(byo, opts);
+    CheckEqual("pure 10s byoyomi target unchanged", b.target_stop_ms, 9900);
+    CheckEqual("pure 10s byoyomi has no extension", b.allow_extension, false);
+  }
+
   std::cout << "\n=== Summary: " << failures << " failed ===\n";
   return failures == 0 ? 0 : 1;
 }

@@ -241,6 +241,78 @@ void TreeMemory::ReclaimGC(size_t target_bytes, int max_wait_ms,
   GarbageCollector().ReclaimUntil(target_bytes, max_wait_ms, max_helpers);
 }
 
+size_t PruneSubtreesByVisits(uct_node_t* root, int max_visits,
+                             int max_helpers) {
+  if (!root || !root->IsExpanded() || root->child_num <= 0 || !root->child) {
+    return 0;
+  }
+
+  std::vector<uct_node_t*> stack;
+  stack.reserve(1024);
+  stack.push_back(root);
+
+  std::vector<std::unique_ptr<uct_node_t>> detached;
+  detached.reserve(1024);
+
+  while (!stack.empty()) {
+    uct_node_t* node = stack.back();
+    stack.pop_back();
+    if (!node || !node->IsExpanded() || node->child_num <= 0 || !node->child) {
+      continue;
+    }
+    for (int i = 0; i < node->child_num; ++i) {
+      auto& edge = node->child[i];
+      uct_node_t* child = edge.node.get();
+      if (!child) continue;
+      if (edge.IsWin() || edge.IsLose() || edge.IsDraw()) continue;
+      const int visits = edge.move_count.load(std::memory_order_relaxed);
+      if (visits <= max_visits) {
+        if (auto taken = edge.node.Take()) {
+          detached.push_back(std::move(taken));
+        }
+      } else if (child->IsExpanded() && child->child_num > 0 && child->child) {
+        stack.push_back(child);
+      }
+    }
+  }
+
+  const size_t pruned = detached.size();
+  if (pruned == 0) return 0;
+
+  const int workers =
+      (max_helpers > 1 && pruned >= 64)
+          ? std::min<int>(max_helpers, static_cast<int>(pruned / 32))
+          : 1;
+  if (workers <= 1) {
+    detached.clear();
+    TreeMemory::FlushThreadDelta();
+    return pruned;
+  }
+
+  std::atomic<size_t> next_idx{0};
+  auto destroy_chunk = [&]() {
+    constexpr size_t kChunk = 32;
+    while (true) {
+      const size_t start = next_idx.fetch_add(kChunk, std::memory_order_relaxed);
+      if (start >= pruned) break;
+      const size_t end = std::min(start + kChunk, pruned);
+      for (size_t i = start; i < end; ++i) {
+        detached[i].reset();
+      }
+    }
+    TreeMemory::FlushThreadDelta();
+  };
+
+  std::vector<std::thread> helpers;
+  helpers.reserve(static_cast<size_t>(workers - 1));
+  for (int t = 1; t < workers; ++t) {
+    helpers.emplace_back(destroy_chunk);
+  }
+  destroy_chunk();
+  for (auto& t : helpers) t.join();
+  return pruned;
+}
+
 uct_node_t::uct_node_t() {
   AddTreeMemoryBytes(static_cast<ptrdiff_t>(sizeof(uct_node_t)));
 }

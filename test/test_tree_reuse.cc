@@ -268,6 +268,62 @@ void TestReclaimGCDrainsDiscardedSubtrees() {
   Check("ReclaimGC reclaims discarded tree bytes", after_bytes < peak_bytes / 4);
 }
 
+void TestPruneSubtreesByVisitsKeepsPvSpine() {
+  using dlshogi_mcts::PruneSubtreesByVisits;
+  using dlshogi_mcts::TreeMemory;
+  constexpr uint64_t kStartKey = 0x89ab;
+  ShogiBoard board;
+  board.SetStartPos();
+
+  NodeTree tree;
+  tree.ResetToPosition(kStartKey, {});
+  auto* root = tree.GetCurrentHead();
+  root->ExpandNode(&board);
+  root->SetExpanded();
+  Check("prune test root has enough children", root->child_num >= 6);
+  if (root->child_num < 6) return;
+
+  // Child 0 is the high-visit PV spine; children 1..N-1 are 1-visit fringe leaves.
+  root->child[0].move_count.store(100, std::memory_order_relaxed);
+  root->child[0].win.store(60.0f, std::memory_order_relaxed);
+  auto* pv1 = root->CreateChildNode(0);
+  pv1->ExpandNode(&board);
+  pv1->SetExpanded();
+  pv1->child[0].move_count.store(50, std::memory_order_relaxed);
+  pv1->child[0].win.store(25.0f, std::memory_order_relaxed);
+  auto* pv2 = pv1->CreateChildNode(0);
+  pv2->ExpandNode(&board);
+  pv2->SetExpanded();
+  for (int j = 1; j < pv1->child_num; ++j) {
+    pv1->child[j].move_count.store(1, std::memory_order_relaxed);
+    auto* leaf = pv1->CreateChildNode(j);
+    leaf->ExpandNode(&board);
+    leaf->SetExpanded();
+  }
+  for (int i = 1; i < root->child_num; ++i) {
+    root->child[i].move_count.store(1, std::memory_order_relaxed);
+    root->child[i].win.store(0.4f, std::memory_order_relaxed);
+    auto* leaf = root->CreateChildNode(i);
+    leaf->ExpandNode(&board);
+    leaf->SetExpanded();
+  }
+
+  TreeMemory::FlushThreadDelta();
+  const size_t before_bytes = TreeMemory::Bytes().load(std::memory_order_relaxed);
+  const size_t pruned = PruneSubtreesByVisits(root, /*max_visits=*/1, 2);
+  TreeMemory::FlushThreadDelta();
+  const size_t after_bytes = TreeMemory::Bytes().load(std::memory_order_relaxed);
+
+  Check("pruning detaches all 1-visit fringe subtrees",
+        pruned == static_cast<size_t>((root->child_num - 1) + (pv1->child_num - 1)));
+  Check("pruning reclaims >70% of tree memory", after_bytes * 10 < before_bytes * 3);
+  Check("pruning preserves high-visit PV spine",
+        root->child[0].node.get() == pv1 && pv1->child[0].node.get() == pv2);
+  Check("pruning preserves edge stats on pruned siblings",
+        root->child[1].node.get() == nullptr &&
+            root->child[1].move_count.load(std::memory_order_relaxed) == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -281,6 +337,7 @@ int main() {
   TestChangedStartingPosition();
   TestExplicitNewGameReset();
   TestReclaimGCDrainsDiscardedSubtrees();
+  TestPruneSubtreesByVisitsKeepsPvSpine();
 
   std::printf("\n=== Tree reuse: %d failed ===\n", failures);
   return failures == 0 ? 0 : 1;

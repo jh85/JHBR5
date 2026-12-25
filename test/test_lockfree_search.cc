@@ -180,6 +180,47 @@ void TestTreeMemoryLimitStops() {
             r2.time_decision.reason != jhbr2::TimeStopReason::kTreeFull);
 }
 
+void TestRepeatedPvFollowingAvoidsPrematureTreeFull() {
+  // Simulate repeated PV-following moves under a tight 1 MB TreeMemoryMB cap.
+  // Before the high-water-mark pruning/reset fix, advancing along the PV kept
+  // ~90% of the full tree live and caused subsequent moves to immediately hit
+  // kTreeFull in tens of playouts.
+  ShogiBoard board;
+  board.SetStartPos();
+  const uint64_t start_key = board.Hash();
+
+  SearchConfig config = BaseConfig(2);
+  config.max_nodes = 1000000;
+  config.tree_memory_mb = 1;
+  Search search(&g_nets, config);
+
+  // First search intentionally fills the 1 MB tree cap.
+  const SearchResult first = search.Run(board, start_key, {});
+  Check("initial PV-reuse test saturates tight 1 MB tree",
+        first.time_decision.reason == jhbr2::TimeStopReason::kTreeFull);
+  if (first.best_move.is_null() || !IsLegalMove(board, first.best_move)) return;
+
+  std::vector<Move> history;
+  Move next_move = first.best_move;
+  search.SetMaxNodes(250);
+  bool all_completed = true;
+  for (int step = 0; step < 6; ++step) {
+    board.DoMove(next_move);
+    history.push_back(next_move);
+    if (board.GenerateLegalMoves().empty()) break;
+    const SearchResult r = search.Run(board, start_key, history);
+    if (r.nodes < 250 ||
+        r.time_decision.reason == jhbr2::TimeStopReason::kTreeFull ||
+        r.best_move.is_null() || !IsLegalMove(board, r.best_move)) {
+      all_completed = false;
+      break;
+    }
+    next_move = r.best_move;
+  }
+  Check("repeated PV-following searches under tight cap avoid premature tree_full",
+        all_completed);
+}
+
 void TestLeafTerminalDetection() {
   // Black to move, G*5b is mate (white king 5a, black gold 5c... use the
   // classic two-gold mate): king on 5a, black gold on 5c, gold in hand.
@@ -380,6 +421,7 @@ int main(int argc, char** argv) {
   TestSingleThreadDeterminism();
   TestOptionalMontyFeatures();
   TestTreeMemoryLimitStops();
+  TestRepeatedPvFollowingAvoidsPrematureTreeFull();
   TestBatchedLeafSearch();
   TestLeafTerminalDetection();
   TestAdaptiveDeadlineStopsWorkers();
