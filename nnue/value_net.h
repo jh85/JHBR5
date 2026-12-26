@@ -91,6 +91,7 @@ class ValueNet {
   const int32_t* fuse_b = nullptr;                         // [kValueStacks][fuse_h]
   const int8_t* sp_tok_w_pad(int b) const { return sp_tok_w_pad_[b].data(); }
   const int8_t* sp_tok_w_packed(int b) const { return sp_tok_w_packed_[b].data(); }
+  const int8_t* sp_dw_w_k(int b) const { return sp_dw_w_k_[b].data(); }
   const int8_t* sp_ch1_w_packed(int b) const { return sp_ch1_w_packed_[b].data(); }
   const int8_t* sp_ch2_w_packed(int b) const { return sp_ch2_w_packed_[b].data(); }
   const int8_t* fuse_w_packed(int stack) const {
@@ -138,6 +139,7 @@ class ValueNet {
   AlignedBuffer<int8_t> res_w2_sparse_[kMaxValueResBlocks];
   AlignedBuffer<int8_t> sp_tok_w_pad_[kMaxSpatialBlocks];
   AlignedBuffer<int8_t> sp_tok_w_packed_[kMaxSpatialBlocks];
+  AlignedBuffer<int8_t> sp_dw_w_k_[kMaxSpatialBlocks];  // [9][sp_channels]
   AlignedBuffer<int8_t> sp_ch1_w_packed_[kMaxSpatialBlocks];
   AlignedBuffer<int8_t> sp_ch2_w_packed_[kMaxSpatialBlocks];
   AlignedBuffer<int8_t> fuse_w_packed_;
@@ -183,8 +185,10 @@ class ValueScratch {
   AlignedBuffer<int8_t> sp_x_;          // [81 * C]
   AlignedBuffer<int8_t> sp_h_;          // [81 * C]
   AlignedBuffer<int8_t> sp_xt_;         // [C * 96]
+  AlignedBuffer<int8_t> sp_xpad_;       // [11 * 11 * C] zero-bordered 9x9 grid
   AlignedBuffer<int8_t> sp_mid_;        // [81 * 2 * C]
   AlignedBuffer<int32_t> sp_acc_;       // [max(C * 96, 81 * 2 * C, l2, fuse_h)]
+  AlignedBuffer<int32_t> sp_acc_t_;     // [81 * C] transposed tok_lin output
   AlignedBuffer<int8_t> sp_fused_;      // [l2 + 4 * C]
   AlignedBuffer<int8_t> sp_fh_;         // [fuse_h]
   FeatureList<kMaxActivePolicy> sp_p_feats_;

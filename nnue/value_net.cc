@@ -203,6 +203,16 @@ bool ValueNet::Load(const std::string& path, std::string* err) {
       simd::PackGemmWeights(sp_tok_w_pad_[b].data(), kSpatialTokensPad,
                             kSpatialTokensPad, sp_tok_w_packed_[b].data());
 
+      // Pre-transpose dw_w [C][9] -> [9][C] so 3x3 depthwise conv vectorizes
+      // contiguously across channels (16 channels/vector, zero strided writes).
+      sp_dw_w_k_[b].Allocate(static_cast<size_t>(9) * sp_channels_);
+      for (int k = 0; k < 9; ++k) {
+        int8_t* dst = sp_dw_w_k_[b].data() + static_cast<size_t>(k) * sp_channels_;
+        for (int c = 0; c < sp_channels_; ++c) {
+          dst[c] = sp_dw_w[b][static_cast<size_t>(c) * 9 + k];
+        }
+      }
+
       sp_ch1_w_packed_[b].Allocate(simd::GemmPackedBytes(2 * sp_channels_, sp_channels_));
       simd::PackGemmWeights(sp_ch1_w[b], 2 * sp_channels_, sp_channels_,
                             sp_ch1_w_packed_[b].data());
@@ -347,8 +357,11 @@ ValueScratch::ValueScratch(const ValueNet& net)
     sp_x_.Allocate(static_cast<size_t>(kSpatialTokens) * C);
     sp_h_.Allocate(static_cast<size_t>(kSpatialTokens) * C);
     sp_xt_.Allocate(C * kSpatialTokensPad);
+    sp_xpad_.Allocate(static_cast<size_t>(11 * 11) * C);
+    std::memset(sp_xpad_.data(), 0, static_cast<size_t>(11 * 11) * C);
     sp_mid_.Allocate(static_cast<size_t>(kSpatialTokens) * 2 * C);
     sp_acc_.Allocate(acc_sz);
+    sp_acc_t_.Allocate(static_cast<size_t>(kSpatialTokens) * C);
     sp_fused_.Allocate(l2 + 4 * C);
     sp_fh_.Allocate(fh);
   }
@@ -389,6 +402,340 @@ inline float SCReLU(float x) {
   x = std::clamp(x, 0.0f, 1.0f);
   return x * x;
 }
+
+#if defined(JHBR5_SIMD_NEON)
+
+inline void ClampI16ToI8Neon(const int16_t* src, int n, int8_t* dst) {
+  const int16x8_t v127 = vdupq_n_s16(127);
+  int i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const int16x8_t a = vminq_s16(vld1q_s16(src + i), v127);
+    const int16x8_t b = vminq_s16(vld1q_s16(src + i + 8), v127);
+    vst1q_s8(dst + i, vcombine_s8(vmovn_s16(a), vmovn_s16(b)));
+  }
+  for (; i < n; ++i) {
+    dst[i] = static_cast<int8_t>(std::min<int16_t>(src[i], 127));
+  }
+}
+
+inline void AddI16ToI32Neon(const int16_t* row, int C, int32_t* acc) {
+  for (int c = 0; c < C; c += 16) {
+    const int16x8_t r0 = vld1q_s16(row + c);
+    const int16x8_t r1 = vld1q_s16(row + c + 8);
+    vst1q_s32(acc + c + 0, vaddw_s16(vld1q_s32(acc + c + 0), vget_low_s16(r0)));
+    vst1q_s32(acc + c + 4, vaddw_high_s16(vld1q_s32(acc + c + 4), r0));
+    vst1q_s32(acc + c + 8, vaddw_s16(vld1q_s32(acc + c + 8), vget_low_s16(r1)));
+    vst1q_s32(acc + c + 12, vaddw_high_s16(vld1q_s32(acc + c + 12), r1));
+  }
+}
+
+inline void SpatialEmbBuildNeon(const int32_t* global_acc, const int16_t* sp_sq_emb,
+                                const int16_t* sp_pos_emb, const uint8_t* grid_id,
+                                int C, int8_t* x) {
+  constexpr int32_t kEmbRound = 1 << (kSpatialEmbShift - 1);
+  const int32x4_t vround = vdupq_n_s32(kEmbRound);
+  const int32x4_t vzero = vdupq_n_s32(0);
+  const int32x4_t v127 = vdupq_n_s32(127);
+  for (int sq = 0; sq < kSpatialTokens; ++sq) {
+    const int16_t* sq_row = sp_sq_emb + static_cast<size_t>(grid_id[sq]) * C;
+    const int16_t* pos_row = sp_pos_emb + static_cast<size_t>(sq) * C;
+    int8_t* dst = x + static_cast<size_t>(sq) * C;
+    for (int c = 0; c < C; c += 16) {
+      const int16x8_t s0 = vld1q_s16(sq_row + c);
+      const int16x8_t s1 = vld1q_s16(sq_row + c + 8);
+      const int16x8_t p0 = vld1q_s16(pos_row + c);
+      const int16x8_t p1 = vld1q_s16(pos_row + c + 8);
+      int32x4_t g0 = vaddq_s32(vld1q_s32(global_acc + c + 0), vround);
+      int32x4_t g1 = vaddq_s32(vld1q_s32(global_acc + c + 4), vround);
+      int32x4_t g2 = vaddq_s32(vld1q_s32(global_acc + c + 8), vround);
+      int32x4_t g3 = vaddq_s32(vld1q_s32(global_acc + c + 12), vround);
+      g0 = vaddw_s16(vaddw_s16(g0, vget_low_s16(s0)), vget_low_s16(p0));
+      g1 = vaddw_high_s16(vaddw_high_s16(g1, s0), p0);
+      g2 = vaddw_s16(vaddw_s16(g2, vget_low_s16(s1)), vget_low_s16(p1));
+      g3 = vaddw_high_s16(vaddw_high_s16(g3, s1), p1);
+      g0 = vminq_s32(v127, vmaxq_s32(vzero, vshrq_n_s32(g0, kSpatialEmbShift)));
+      g1 = vminq_s32(v127, vmaxq_s32(vzero, vshrq_n_s32(g1, kSpatialEmbShift)));
+      g2 = vminq_s32(v127, vmaxq_s32(vzero, vshrq_n_s32(g2, kSpatialEmbShift)));
+      g3 = vminq_s32(v127, vmaxq_s32(vzero, vshrq_n_s32(g3, kSpatialEmbShift)));
+      const int16x8_t lo = vcombine_s16(vmovn_s32(g0), vmovn_s32(g1));
+      const int16x8_t hi = vcombine_s16(vmovn_s32(g2), vmovn_s32(g3));
+      vst1q_s8(dst + c, vcombine_s8(vmovn_s16(lo), vmovn_s16(hi)));
+    }
+  }
+}
+
+// NEON 8x8 byte-block transpose x[81][C] -> xt[C][96] with zero-pad cols 81..95.
+inline void Transpose81xCToCx96Neon(const int8_t* x, int C, int8_t* xt) {
+  for (int sq = 0; sq < 80; sq += 8) {
+    for (int c = 0; c < C; c += 8) {
+      const int8_t* src = x + static_cast<size_t>(sq) * C + c;
+      const int8x8_t r0 = vld1_s8(src + static_cast<size_t>(0) * C);
+      const int8x8_t r1 = vld1_s8(src + static_cast<size_t>(1) * C);
+      const int8x8_t r2 = vld1_s8(src + static_cast<size_t>(2) * C);
+      const int8x8_t r3 = vld1_s8(src + static_cast<size_t>(3) * C);
+      const int8x8_t r4 = vld1_s8(src + static_cast<size_t>(4) * C);
+      const int8x8_t r5 = vld1_s8(src + static_cast<size_t>(5) * C);
+      const int8x8_t r6 = vld1_s8(src + static_cast<size_t>(6) * C);
+      const int8x8_t r7 = vld1_s8(src + static_cast<size_t>(7) * C);
+
+      const int8x8_t a0 = vtrn1_s8(r0, r1), a1 = vtrn2_s8(r0, r1);
+      const int8x8_t a2 = vtrn1_s8(r2, r3), a3 = vtrn2_s8(r2, r3);
+      const int8x8_t a4 = vtrn1_s8(r4, r5), a5 = vtrn2_s8(r4, r5);
+      const int8x8_t a6 = vtrn1_s8(r6, r7), a7 = vtrn2_s8(r6, r7);
+
+      const int16x4_t b0 = vtrn1_s16(vreinterpret_s16_s8(a0), vreinterpret_s16_s8(a2));
+      const int16x4_t b2 = vtrn2_s16(vreinterpret_s16_s8(a0), vreinterpret_s16_s8(a2));
+      const int16x4_t b1 = vtrn1_s16(vreinterpret_s16_s8(a1), vreinterpret_s16_s8(a3));
+      const int16x4_t b3 = vtrn2_s16(vreinterpret_s16_s8(a1), vreinterpret_s16_s8(a3));
+      const int16x4_t b4 = vtrn1_s16(vreinterpret_s16_s8(a4), vreinterpret_s16_s8(a6));
+      const int16x4_t b6 = vtrn2_s16(vreinterpret_s16_s8(a4), vreinterpret_s16_s8(a6));
+      const int16x4_t b5 = vtrn1_s16(vreinterpret_s16_s8(a5), vreinterpret_s16_s8(a7));
+      const int16x4_t b7 = vtrn2_s16(vreinterpret_s16_s8(a5), vreinterpret_s16_s8(a7));
+
+      int8_t* dst = xt + static_cast<size_t>(c) * kSpatialTokensPad + sq;
+      vst1_s8(dst + 0 * kSpatialTokensPad, vreinterpret_s8_s32(vtrn1_s32(vreinterpret_s32_s16(b0), vreinterpret_s32_s16(b4))));
+      vst1_s8(dst + 4 * kSpatialTokensPad, vreinterpret_s8_s32(vtrn2_s32(vreinterpret_s32_s16(b0), vreinterpret_s32_s16(b4))));
+      vst1_s8(dst + 1 * kSpatialTokensPad, vreinterpret_s8_s32(vtrn1_s32(vreinterpret_s32_s16(b1), vreinterpret_s32_s16(b5))));
+      vst1_s8(dst + 5 * kSpatialTokensPad, vreinterpret_s8_s32(vtrn2_s32(vreinterpret_s32_s16(b1), vreinterpret_s32_s16(b5))));
+      vst1_s8(dst + 2 * kSpatialTokensPad, vreinterpret_s8_s32(vtrn1_s32(vreinterpret_s32_s16(b2), vreinterpret_s32_s16(b6))));
+      vst1_s8(dst + 6 * kSpatialTokensPad, vreinterpret_s8_s32(vtrn2_s32(vreinterpret_s32_s16(b2), vreinterpret_s32_s16(b6))));
+      vst1_s8(dst + 3 * kSpatialTokensPad, vreinterpret_s8_s32(vtrn1_s32(vreinterpret_s32_s16(b3), vreinterpret_s32_s16(b7))));
+      vst1_s8(dst + 7 * kSpatialTokensPad, vreinterpret_s8_s32(vtrn2_s32(vreinterpret_s32_s16(b3), vreinterpret_s32_s16(b7))));
+    }
+  }
+  const int8_t* row80 = x + static_cast<size_t>(80) * C;
+  const int8x16_t vzero = vdupq_n_s8(0);
+  for (int c = 0; c < C; ++c) {
+    int8_t* dst = xt + static_cast<size_t>(c) * kSpatialTokensPad + 80;
+    vst1q_s8(dst, vzero);
+    dst[0] = row80[c];
+  }
+}
+
+// NEON 4x4 int32 transpose acc[C][96] -> acc_t[81][C].
+inline void TransposeCx96To81xCNeon(const int32_t* acc, int C, int32_t* acc_t) {
+  for (int c = 0; c < C; c += 4) {
+    const int32_t* s0 = acc + static_cast<size_t>(c + 0) * kSpatialTokensPad;
+    const int32_t* s1 = acc + static_cast<size_t>(c + 1) * kSpatialTokensPad;
+    const int32_t* s2 = acc + static_cast<size_t>(c + 2) * kSpatialTokensPad;
+    const int32_t* s3 = acc + static_cast<size_t>(c + 3) * kSpatialTokensPad;
+    for (int sq = 0; sq < 80; sq += 4) {
+      const int32x4_t v0 = vld1q_s32(s0 + sq);
+      const int32x4_t v1 = vld1q_s32(s1 + sq);
+      const int32x4_t v2 = vld1q_s32(s2 + sq);
+      const int32x4_t v3 = vld1q_s32(s3 + sq);
+      const int64x2_t t0 = vreinterpretq_s64_s32(vtrn1q_s32(v0, v1));
+      const int64x2_t t1 = vreinterpretq_s64_s32(vtrn2q_s32(v0, v1));
+      const int64x2_t t2 = vreinterpretq_s64_s32(vtrn1q_s32(v2, v3));
+      const int64x2_t t3 = vreinterpretq_s64_s32(vtrn2q_s32(v2, v3));
+      int32_t* d = acc_t + static_cast<size_t>(sq) * C + c;
+      vst1q_s32(d + static_cast<size_t>(0) * C, vreinterpretq_s32_s64(vzip1q_s64(t0, t2)));
+      vst1q_s32(d + static_cast<size_t>(1) * C, vreinterpretq_s32_s64(vzip1q_s64(t1, t3)));
+      vst1q_s32(d + static_cast<size_t>(2) * C, vreinterpretq_s32_s64(vzip2q_s64(t0, t2)));
+      vst1q_s32(d + static_cast<size_t>(3) * C, vreinterpretq_s32_s64(vzip2q_s64(t1, t3)));
+    }
+    int32_t* d80 = acc_t + static_cast<size_t>(80) * C + c;
+    d80[0] = s0[80];
+    d80[1] = s1[80];
+    d80[2] = s2[80];
+    d80[3] = s3[80];
+  }
+}
+
+// Branchless 16-channel-vectorized 3x3 depthwise conv + tok_lin + biases +
+// residual CReLU. Because x in [0,127] and dw_w in [-128,127], summing 2
+// products lies in [-32512, +32258] (strictly inside int16_t), guaranteeing
+// 100% bit-exact parity with int32_t scalar accumulation.
+inline void SpatialDwConvResNeon(const int8_t* x, int8_t* xpad,
+                                 const int32_t* acc_t, const int32_t* tok_b,
+                                 const int8_t* dw_w_k, const int32_t* dw_b,
+                                 int C, int8_t* h) {
+  const size_t row_bytes = static_cast<size_t>(9) * C;
+  const size_t pad_row_stride = static_cast<size_t>(11) * C;
+  for (int r = 0; r < 9; ++r) {
+    std::memcpy(xpad + static_cast<size_t>(r + 1) * pad_row_stride + C,
+                x + static_cast<size_t>(r) * row_bytes, row_bytes);
+  }
+
+  const int16x8_t vzero16 = vdupq_n_s16(0);
+  const int16x8_t v127_16 = vdupq_n_s16(127);
+
+  for (int c = 0; c < C; c += 16) {
+    const int8x16_t k0 = vld1q_s8(dw_w_k + static_cast<size_t>(0) * C + c);
+    const int8x16_t k1 = vld1q_s8(dw_w_k + static_cast<size_t>(1) * C + c);
+    const int8x16_t k2 = vld1q_s8(dw_w_k + static_cast<size_t>(2) * C + c);
+    const int8x16_t k3 = vld1q_s8(dw_w_k + static_cast<size_t>(3) * C + c);
+    const int8x16_t k4 = vld1q_s8(dw_w_k + static_cast<size_t>(4) * C + c);
+    const int8x16_t k5 = vld1q_s8(dw_w_k + static_cast<size_t>(5) * C + c);
+    const int8x16_t k6 = vld1q_s8(dw_w_k + static_cast<size_t>(6) * C + c);
+    const int8x16_t k7 = vld1q_s8(dw_w_k + static_cast<size_t>(7) * C + c);
+    const int8x16_t k8 = vld1q_s8(dw_w_k + static_cast<size_t>(8) * C + c);
+    const int8x8_t k0l = vget_low_s8(k0), k1l = vget_low_s8(k1);
+    const int8x8_t k2l = vget_low_s8(k2), k3l = vget_low_s8(k3);
+    const int8x8_t k4l = vget_low_s8(k4), k5l = vget_low_s8(k5);
+    const int8x8_t k6l = vget_low_s8(k6), k7l = vget_low_s8(k7);
+    const int8x8_t k8l = vget_low_s8(k8);
+
+    const int32x4_t db0 = vaddq_s32(vld1q_s32(dw_b + c + 0), vdupq_n_s32(32));
+    const int32x4_t db1 = vaddq_s32(vld1q_s32(dw_b + c + 4), vdupq_n_s32(32));
+    const int32x4_t db2 = vaddq_s32(vld1q_s32(dw_b + c + 8), vdupq_n_s32(32));
+    const int32x4_t db3 = vaddq_s32(vld1q_s32(dw_b + c + 12), vdupq_n_s32(32));
+
+    for (int r = 0; r < 9; ++r) {
+      const int8_t* pr0 = xpad + static_cast<size_t>(r + 0) * pad_row_stride + c;
+      const int8_t* pr1 = xpad + static_cast<size_t>(r + 1) * pad_row_stride + c;
+      const int8_t* pr2 = xpad + static_cast<size_t>(r + 2) * pad_row_stride + c;
+      int8x16_t p0 = vld1q_s8(pr0);
+      int8x16_t p1 = vld1q_s8(pr0 + C);
+      int8x16_t p3 = vld1q_s8(pr1);
+      int8x16_t p4 = vld1q_s8(pr1 + C);
+      int8x16_t p6 = vld1q_s8(pr2);
+      int8x16_t p7 = vld1q_s8(pr2 + C);
+      for (int f = 0; f < 9; ++f) {
+        const int sq = r * 9 + f;
+        const size_t f_off = static_cast<size_t>(f + 2) * C;
+        const int8x16_t p2 = vld1q_s8(pr0 + f_off);
+        const int8x16_t p5 = vld1q_s8(pr1 + f_off);
+        const int8x16_t p8 = vld1q_s8(pr2 + f_off);
+
+        const int32_t* at = acc_t + static_cast<size_t>(sq) * C + c;
+        const int32x4_t tb = vdupq_n_s32(tok_b[sq]);
+        int32x4_t a0 = vaddq_s32(vaddq_s32(vld1q_s32(at + 0), tb), db0);
+        int32x4_t a1 = vaddq_s32(vaddq_s32(vld1q_s32(at + 4), tb), db1);
+        int32x4_t a2 = vaddq_s32(vaddq_s32(vld1q_s32(at + 8), tb), db2);
+        int32x4_t a3 = vaddq_s32(vaddq_s32(vld1q_s32(at + 12), tb), db3);
+
+        int16x8_t pl, ph;
+        pl = vmlal_s8(vmull_s8(vget_low_s8(p0), k0l), vget_low_s8(p1), k1l);
+        ph = vmlal_high_s8(vmull_high_s8(p0, k0), p1, k1);
+        a0 = vaddw_s16(a0, vget_low_s16(pl));
+        a1 = vaddw_high_s16(a1, pl);
+        a2 = vaddw_s16(a2, vget_low_s16(ph));
+        a3 = vaddw_high_s16(a3, ph);
+
+        pl = vmlal_s8(vmull_s8(vget_low_s8(p2), k2l), vget_low_s8(p3), k3l);
+        ph = vmlal_high_s8(vmull_high_s8(p2, k2), p3, k3);
+        a0 = vaddw_s16(a0, vget_low_s16(pl));
+        a1 = vaddw_high_s16(a1, pl);
+        a2 = vaddw_s16(a2, vget_low_s16(ph));
+        a3 = vaddw_high_s16(a3, ph);
+
+        pl = vmlal_s8(vmull_s8(vget_low_s8(p4), k4l), vget_low_s8(p5), k5l);
+        ph = vmlal_high_s8(vmull_high_s8(p4, k4), p5, k5);
+        a0 = vaddw_s16(a0, vget_low_s16(pl));
+        a1 = vaddw_high_s16(a1, pl);
+        a2 = vaddw_s16(a2, vget_low_s16(ph));
+        a3 = vaddw_high_s16(a3, ph);
+
+        pl = vmlal_s8(vmull_s8(vget_low_s8(p6), k6l), vget_low_s8(p7), k7l);
+        ph = vmlal_high_s8(vmull_high_s8(p6, k6), p7, k7);
+        a0 = vaddw_s16(a0, vget_low_s16(pl));
+        a1 = vaddw_high_s16(a1, pl);
+        a2 = vaddw_s16(a2, vget_low_s16(ph));
+        a3 = vaddw_high_s16(a3, ph);
+
+        pl = vmull_s8(vget_low_s8(p8), k8l);
+        ph = vmull_high_s8(p8, k8);
+        a0 = vaddw_s16(a0, vget_low_s16(pl));
+        a1 = vaddw_high_s16(a1, pl);
+        a2 = vaddw_s16(a2, vget_low_s16(ph));
+        a3 = vaddw_high_s16(a3, ph);
+
+        const int16x8_t xlo = vmovl_s8(vget_low_s8(p4));
+        const int16x8_t xhi = vmovl_high_s8(p4);
+        int16x8_t lo = vqaddq_s16(
+            vcombine_s16(vqshrn_n_s32(a0, kDenseShift), vqshrn_n_s32(a1, kDenseShift)), xlo);
+        int16x8_t hi = vqaddq_s16(
+            vcombine_s16(vqshrn_n_s32(a2, kDenseShift), vqshrn_n_s32(a3, kDenseShift)), xhi);
+        lo = vminq_s16(v127_16, vmaxq_s16(vzero16, lo));
+        hi = vminq_s16(v127_16, vmaxq_s16(vzero16, hi));
+        vst1q_s8(h + static_cast<size_t>(sq) * C + c,
+                 vcombine_s8(vmovn_s16(lo), vmovn_s16(hi)));
+        p0 = p1; p1 = p2;
+        p3 = p4; p4 = p5;
+        p6 = p7; p7 = p8;
+      }
+    }
+  }
+}
+
+inline void SpatialCh1SCReLUNeon(const int32_t* acc, const int32_t* bias,
+                                 int C2, int8_t* mid) {
+  const int32x4_t v32 = vdupq_n_s32(32);
+  const int16x8_t vzero16 = vdupq_n_s16(0);
+  const int16x8_t vqa16 = vdupq_n_s16(kQA);
+  const int16x8_t v127_16 = vdupq_n_s16(127);
+  for (int sq = 0; sq < kSpatialTokens; ++sq) {
+    const int32_t* arow = acc + static_cast<size_t>(sq) * C2;
+    int8_t* mrow = mid + static_cast<size_t>(sq) * C2;
+    for (int j = 0; j < C2; j += 16) {
+      const int32x4_t a0 = vaddq_s32(vaddq_s32(vld1q_s32(arow + j + 0), vld1q_s32(bias + j + 0)), v32);
+      const int32x4_t a1 = vaddq_s32(vaddq_s32(vld1q_s32(arow + j + 4), vld1q_s32(bias + j + 4)), v32);
+      const int32x4_t a2 = vaddq_s32(vaddq_s32(vld1q_s32(arow + j + 8), vld1q_s32(bias + j + 8)), v32);
+      const int32x4_t a3 = vaddq_s32(vaddq_s32(vld1q_s32(arow + j + 12), vld1q_s32(bias + j + 12)), v32);
+      int16x8_t lo = vcombine_s16(vqshrn_n_s32(a0, kDenseShift), vqshrn_n_s32(a1, kDenseShift));
+      int16x8_t hi = vcombine_s16(vqshrn_n_s32(a2, kDenseShift), vqshrn_n_s32(a3, kDenseShift));
+      lo = vminq_s16(vqa16, vmaxq_s16(vzero16, lo));
+      hi = vminq_s16(vqa16, vmaxq_s16(vzero16, hi));
+      lo = vminq_s16(v127_16, vshrq_n_s16(vmulq_s16(lo, lo), 7));
+      hi = vminq_s16(v127_16, vshrq_n_s16(vmulq_s16(hi, hi), 7));
+      vst1q_s8(mrow + j, vcombine_s8(vmovn_s16(lo), vmovn_s16(hi)));
+    }
+  }
+}
+
+inline void SpatialCh2ResCReLUNeon(const int32_t* acc, const int32_t* bias,
+                                   const int8_t* h, int C, int8_t* x) {
+  const int32x4_t v32 = vdupq_n_s32(32);
+  const int16x8_t vzero16 = vdupq_n_s16(0);
+  const int16x8_t v127_16 = vdupq_n_s16(127);
+  for (int sq = 0; sq < kSpatialTokens; ++sq) {
+    const int32_t* arow = acc + static_cast<size_t>(sq) * C;
+    const int8_t* hrow = h + static_cast<size_t>(sq) * C;
+    int8_t* xdst = x + static_cast<size_t>(sq) * C;
+    for (int c = 0; c < C; c += 16) {
+      const int32x4_t a0 = vaddq_s32(vaddq_s32(vld1q_s32(arow + c + 0), vld1q_s32(bias + c + 0)), v32);
+      const int32x4_t a1 = vaddq_s32(vaddq_s32(vld1q_s32(arow + c + 4), vld1q_s32(bias + c + 4)), v32);
+      const int32x4_t a2 = vaddq_s32(vaddq_s32(vld1q_s32(arow + c + 8), vld1q_s32(bias + c + 8)), v32);
+      const int32x4_t a3 = vaddq_s32(vaddq_s32(vld1q_s32(arow + c + 12), vld1q_s32(bias + c + 12)), v32);
+      const int8x16_t hv = vld1q_s8(hrow + c);
+      int16x8_t lo = vqaddq_s16(
+          vcombine_s16(vqshrn_n_s32(a0, kDenseShift), vqshrn_n_s32(a1, kDenseShift)),
+          vmovl_s8(vget_low_s8(hv)));
+      int16x8_t hi = vqaddq_s16(
+          vcombine_s16(vqshrn_n_s32(a2, kDenseShift), vqshrn_n_s32(a3, kDenseShift)),
+          vmovl_high_s8(hv));
+      lo = vminq_s16(v127_16, vmaxq_s16(vzero16, lo));
+      hi = vminq_s16(v127_16, vmaxq_s16(vzero16, hi));
+      vst1q_s8(xdst + c, vcombine_s8(vmovn_s16(lo), vmovn_s16(hi)));
+    }
+  }
+}
+
+inline void SpatialReadoutPoolNeon(const int8_t* x, int C, int8_t* g_mean,
+                                   int8_t* g_max) {
+  for (int c = 0; c < C; c += 16) {
+    int16x8_t slo = vdupq_n_s16(0);
+    int16x8_t shi = vdupq_n_s16(0);
+    int8x16_t vmax = vdupq_n_s8(0);
+    for (int sq = 0; sq < kSpatialTokens; ++sq) {
+      const int8x16_t v = vld1q_s8(x + static_cast<size_t>(sq) * C + c);
+      slo = vaddw_s8(slo, vget_low_s8(v));
+      shi = vaddw_high_s8(shi, v);
+      vmax = vmaxq_s8(vmax, v);
+    }
+    vst1q_s8(g_max + c, vmax);
+    int16_t sum[16];
+    vst1q_s16(sum, slo);
+    vst1q_s16(sum + 8, shi);
+    for (int k = 0; k < 16; ++k) {
+      g_mean[c + k] = static_cast<int8_t>(
+          std::clamp((static_cast<int32_t>(sum[k]) + 40) / kSpatialTokens, 0, 127));
+    }
+  }
+}
+
+#endif  // JHBR5_SIMD_NEON
 
 }  // namespace
 
@@ -528,8 +875,15 @@ Wdl ValueScratch::EvaluateSpatial(const ShogiBoard& board) {
   rows_b_ += static_cast<uint64_t>(feats_b_.n);
 
   int8_t* sp_act = sp_act_.data();
-  for (int i = 0; i < n2; ++i) {
-    sp_act[i] = static_cast<int8_t>(std::min<int16_t>(act16[i], 127));
+#if defined(JHBR5_SIMD_NEON)
+  if (!simd::force_scalar) {
+    ClampI16ToI8Neon(act16, n2, sp_act);
+  } else
+#endif
+  {
+    for (int i = 0; i < n2; ++i) {
+      sp_act[i] = static_cast<int8_t>(std::min<int16_t>(act16[i], 127));
+    }
   }
 
   // PST skip over leading absolute board+hand slots.
@@ -579,24 +933,39 @@ Wdl ValueScratch::EvaluateSpatial(const ShogiBoard& board) {
       else if (piece_id == kTypeIds) opp_ksq = msq;
     } else if (idx < kPolicyOwnKingLocalOff) {
       const int16_t* row = net_->sp_hand_emb + static_cast<size_t>(idx - kPolicyBoardInputs) * C;
+#if defined(JHBR5_SIMD_NEON)
+      if (!simd::force_scalar) AddI16ToI32Neon(row, C, global_acc);
+      else
+#endif
       for (int c = 0; c < C; ++c) global_acc[c] += row[c];
     } else {
       const int16_t* row = net_->sp_ctx_emb + static_cast<size_t>(idx - kPolicyOwnKingLocalOff) * C;
+#if defined(JHBR5_SIMD_NEON)
+      if (!simd::force_scalar) AddI16ToI32Neon(row, C, global_acc);
+      else
+#endif
       for (int c = 0; c < C; ++c) global_acc[c] += row[c];
     }
   }
 
   int8_t* x = sp_x_.data();
-  constexpr int32_t kEmbRound = 1 << (kSpatialEmbShift - 1);
-  for (int sq = 0; sq < kSpatialTokens; ++sq) {
-    const int16_t* sq_row = net_->sp_sq_emb + static_cast<size_t>(grid_id[sq]) * C;
-    const int16_t* pos_row = net_->sp_pos_emb + static_cast<size_t>(sq) * C;
-    int8_t* dst = x + static_cast<size_t>(sq) * C;
-    for (int c = 0; c < C; ++c) {
-      const int32_t v = (global_acc[c] + static_cast<int32_t>(sq_row[c]) +
-                         static_cast<int32_t>(pos_row[c]) + kEmbRound) >>
-                        kSpatialEmbShift;
-      dst[c] = static_cast<int8_t>(std::clamp(v, 0, 127));
+#if defined(JHBR5_SIMD_NEON)
+  if (!simd::force_scalar) {
+    SpatialEmbBuildNeon(global_acc, net_->sp_sq_emb, net_->sp_pos_emb, grid_id, C, x);
+  } else
+#endif
+  {
+    constexpr int32_t kEmbRound = 1 << (kSpatialEmbShift - 1);
+    for (int sq = 0; sq < kSpatialTokens; ++sq) {
+      const int16_t* sq_row = net_->sp_sq_emb + static_cast<size_t>(grid_id[sq]) * C;
+      const int16_t* pos_row = net_->sp_pos_emb + static_cast<size_t>(sq) * C;
+      int8_t* dst = x + static_cast<size_t>(sq) * C;
+      for (int c = 0; c < C; ++c) {
+        const int32_t v = (global_acc[c] + static_cast<int32_t>(sq_row[c]) +
+                           static_cast<int32_t>(pos_row[c]) + kEmbRound) >>
+                          kSpatialEmbShift;
+        dst[c] = static_cast<int8_t>(std::clamp(v, 0, 127));
+      }
     }
   }
 
@@ -605,12 +974,19 @@ Wdl ValueScratch::EvaluateSpatial(const ShogiBoard& board) {
   int8_t* mid = sp_mid_.data();
   for (int blk = 0; blk < net_->sp_blocks(); ++blk) {
     // 1. Transpose x[81][C] -> xt[C][96] (zero-padded cols 81..95).
-    for (int c = 0; c < C; ++c) {
-      int8_t* xrow = xt + static_cast<size_t>(c) * kSpatialTokensPad;
-      for (int sq = 0; sq < kSpatialTokens; ++sq) {
-        xrow[sq] = x[static_cast<size_t>(sq) * C + c];
+#if defined(JHBR5_SIMD_NEON)
+    if (!simd::force_scalar) {
+      Transpose81xCToCx96Neon(x, C, xt);
+    } else
+#endif
+    {
+      for (int c = 0; c < C; ++c) {
+        int8_t* xrow = xt + static_cast<size_t>(c) * kSpatialTokensPad;
+        for (int sq = 0; sq < kSpatialTokens; ++sq) {
+          xrow[sq] = x[static_cast<size_t>(sq) * C + c];
+        }
+        std::memset(xrow + kSpatialTokens, 0, kSpatialTokensPad - kSpatialTokens);
       }
-      std::memset(xrow + kSpatialTokens, 0, kSpatialTokensPad - kSpatialTokens);
     }
 
     // 2. Global 81x81 token mixing via 16-aligned GemmI8I8 (B=C, N=96, K=96).
@@ -619,28 +995,37 @@ Wdl ValueScratch::EvaluateSpatial(const ShogiBoard& board) {
 
     // 3. 3x3 depthwise local conv on 9x9 grid + residual CReLU -> h[81][C].
     const int32_t* tok_b = net_->sp_tok_b[blk];
-    for (int c = 0; c < C; ++c) {
-      const int8_t* xrow = xt + static_cast<size_t>(c) * kSpatialTokensPad;
-      const int32_t* arow = acc + static_cast<size_t>(c) * kSpatialTokensPad;
-      const int8_t* dw = net_->sp_dw_w[blk] + static_cast<size_t>(c) * 9;
-      const int32_t dw_b = net_->sp_dw_b[blk][c];
-      for (int r = 0; r < 9; ++r) {
-        const int r_base = r * 9;
-        for (int f = 0; f < 9; ++f) {
-          const int sq = r_base + f;
-          int32_t dw_acc = 0;
-          for (int dr = -1; dr <= 1; ++dr) {
-            const int nr = r + dr;
-            if (static_cast<unsigned>(nr) >= 9u) continue;
-            const int nr_base = nr * 9;
-            const int kr_base = (dr + 1) * 3;
-            if (f > 0) dw_acc += static_cast<int32_t>(xrow[nr_base + f - 1]) * dw[kr_base + 0];
-            dw_acc += static_cast<int32_t>(xrow[nr_base + f]) * dw[kr_base + 1];
-            if (f < 8) dw_acc += static_cast<int32_t>(xrow[nr_base + f + 1]) * dw[kr_base + 2];
+#if defined(JHBR5_SIMD_NEON)
+    if (!simd::force_scalar) {
+      TransposeCx96To81xCNeon(acc, C, sp_acc_t_.data());
+      SpatialDwConvResNeon(x, sp_xpad_.data(), sp_acc_t_.data(), tok_b,
+                           net_->sp_dw_w_k(blk), net_->sp_dw_b[blk], C, h);
+    } else
+#endif
+    {
+      for (int c = 0; c < C; ++c) {
+        const int8_t* xrow = xt + static_cast<size_t>(c) * kSpatialTokensPad;
+        const int32_t* arow = acc + static_cast<size_t>(c) * kSpatialTokensPad;
+        const int8_t* dw = net_->sp_dw_w[blk] + static_cast<size_t>(c) * 9;
+        const int32_t dw_b = net_->sp_dw_b[blk][c];
+        for (int r = 0; r < 9; ++r) {
+          const int r_base = r * 9;
+          for (int f = 0; f < 9; ++f) {
+            const int sq = r_base + f;
+            int32_t dw_acc = 0;
+            for (int dr = -1; dr <= 1; ++dr) {
+              const int nr = r + dr;
+              if (static_cast<unsigned>(nr) >= 9u) continue;
+              const int nr_base = nr * 9;
+              const int kr_base = (dr + 1) * 3;
+              if (f > 0) dw_acc += static_cast<int32_t>(xrow[nr_base + f - 1]) * dw[kr_base + 0];
+              dw_acc += static_cast<int32_t>(xrow[nr_base + f]) * dw[kr_base + 1];
+              if (f < 8) dw_acc += static_cast<int32_t>(xrow[nr_base + f + 1]) * dw[kr_base + 2];
+            }
+            const int32_t delta = (arow[sq] + dw_acc + tok_b[sq] + dw_b + 32) >> kDenseShift;
+            h[static_cast<size_t>(sq) * C + c] = static_cast<int8_t>(
+                std::clamp(static_cast<int32_t>(xrow[sq]) + delta, 0, 127));
           }
-          const int32_t delta = (arow[sq] + dw_acc + tok_b[sq] + dw_b + 32) >> kDenseShift;
-          h[static_cast<size_t>(sq) * C + c] = static_cast<int8_t>(
-              std::clamp(static_cast<int32_t>(xrow[sq]) + delta, 0, 127));
         }
       }
     }
@@ -650,12 +1035,19 @@ Wdl ValueScratch::EvaluateSpatial(const ShogiBoard& board) {
     simd::GemmI8I8(h, net_->sp_ch1_w[blk], net_->sp_ch1_w_packed(blk), acc,
                    kSpatialTokens, C2, C);
     const int32_t* c1b = net_->sp_ch1_b[blk];
-    for (int sq = 0; sq < kSpatialTokens; ++sq) {
-      const int32_t* arow = acc + static_cast<size_t>(sq) * C2;
-      int8_t* mrow = mid + static_cast<size_t>(sq) * C2;
-      for (int j = 0; j < C2; ++j) {
-        const int32_t cv = std::clamp((arow[j] + c1b[j] + 32) >> kDenseShift, 0, kQA);
-        mrow[j] = static_cast<int8_t>(std::min((cv * cv) >> 7, 127));
+#if defined(JHBR5_SIMD_NEON)
+    if (!simd::force_scalar) {
+      SpatialCh1SCReLUNeon(acc, c1b, C2, mid);
+    } else
+#endif
+    {
+      for (int sq = 0; sq < kSpatialTokens; ++sq) {
+        const int32_t* arow = acc + static_cast<size_t>(sq) * C2;
+        int8_t* mrow = mid + static_cast<size_t>(sq) * C2;
+        for (int j = 0; j < C2; ++j) {
+          const int32_t cv = std::clamp((arow[j] + c1b[j] + 32) >> kDenseShift, 0, kQA);
+          mrow[j] = static_cast<int8_t>(std::min((cv * cv) >> 7, 127));
+        }
       }
     }
 
@@ -663,14 +1055,21 @@ Wdl ValueScratch::EvaluateSpatial(const ShogiBoard& board) {
     simd::GemmI8I8(mid, net_->sp_ch2_w[blk], net_->sp_ch2_w_packed(blk), acc,
                    kSpatialTokens, C, C2);
     const int32_t* c2b = net_->sp_ch2_b[blk];
-    for (int sq = 0; sq < kSpatialTokens; ++sq) {
-      const int32_t* arow = acc + static_cast<size_t>(sq) * C;
-      const int8_t* hrow = h + static_cast<size_t>(sq) * C;
-      int8_t* xdst = x + static_cast<size_t>(sq) * C;
-      for (int c = 0; c < C; ++c) {
-        const int32_t delta = (arow[c] + c2b[c] + 32) >> kDenseShift;
-        xdst[c] = static_cast<int8_t>(
-            std::clamp(static_cast<int32_t>(hrow[c]) + delta, 0, 127));
+#if defined(JHBR5_SIMD_NEON)
+    if (!simd::force_scalar) {
+      SpatialCh2ResCReLUNeon(acc, c2b, h, C, x);
+    } else
+#endif
+    {
+      for (int sq = 0; sq < kSpatialTokens; ++sq) {
+        const int32_t* arow = acc + static_cast<size_t>(sq) * C;
+        const int8_t* hrow = h + static_cast<size_t>(sq) * C;
+        int8_t* xdst = x + static_cast<size_t>(sq) * C;
+        for (int c = 0; c < C; ++c) {
+          const int32_t delta = (arow[c] + c2b[c] + 32) >> kDenseShift;
+          xdst[c] = static_cast<int8_t>(
+              std::clamp(static_cast<int32_t>(hrow[c]) + delta, 0, 127));
+        }
       }
     }
   }
@@ -683,20 +1082,27 @@ Wdl ValueScratch::EvaluateSpatial(const ShogiBoard& board) {
   int8_t* k_own = g_max + C;
   int8_t* k_opp = k_own + C;
 
-  int32_t col_sum[kMaxSpatialChannels];
-  int8_t col_max[kMaxSpatialChannels];
-  std::memset(col_sum, 0, static_cast<size_t>(C) * sizeof(int32_t));
-  std::memset(col_max, 0, static_cast<size_t>(C));
-  for (int sq = 0; sq < kSpatialTokens; ++sq) {
-    const int8_t* xrow = x + static_cast<size_t>(sq) * C;
-    for (int c = 0; c < C; ++c) {
-      col_sum[c] += xrow[c];
-      if (xrow[c] > col_max[c]) col_max[c] = xrow[c];
+#if defined(JHBR5_SIMD_NEON)
+  if (!simd::force_scalar) {
+    SpatialReadoutPoolNeon(x, C, g_mean, g_max);
+  } else
+#endif
+  {
+    int32_t col_sum[kMaxSpatialChannels];
+    int8_t col_max[kMaxSpatialChannels];
+    std::memset(col_sum, 0, static_cast<size_t>(C) * sizeof(int32_t));
+    std::memset(col_max, 0, static_cast<size_t>(C));
+    for (int sq = 0; sq < kSpatialTokens; ++sq) {
+      const int8_t* xrow = x + static_cast<size_t>(sq) * C;
+      for (int c = 0; c < C; ++c) {
+        col_sum[c] += xrow[c];
+        if (xrow[c] > col_max[c]) col_max[c] = xrow[c];
+      }
     }
-  }
-  for (int c = 0; c < C; ++c) {
-    g_mean[c] = static_cast<int8_t>(std::clamp((col_sum[c] + 40) / kSpatialTokens, 0, 127));
-    g_max[c] = col_max[c];
+    for (int c = 0; c < C; ++c) {
+      g_mean[c] = static_cast<int8_t>(std::clamp((col_sum[c] + 40) / kSpatialTokens, 0, 127));
+      g_max[c] = col_max[c];
+    }
   }
   std::memcpy(k_own, x + static_cast<size_t>(own_ksq) * C, static_cast<size_t>(C));
   std::memcpy(k_opp, x + static_cast<size_t>(opp_ksq) * C, static_cast<size_t>(C));
