@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import jhbr5  # noqa: E402
 from data import RecordDataset  # noqa: E402
 from export import export_policy, export_value, DEFAULT_CALIB  # noqa: E402
-from model import PolicyNet, ValueNet, mlh_loss, policy_loss, value_loss, value_target  # noqa: E402
+from model import FS7SpatialValueNet, PolicyNet, ValueNet, mlh_loss, policy_loss, value_loss, value_target  # noqa: E402
 
 
 def parse_args():
@@ -32,6 +32,10 @@ def parse_args():
     ap.add_argument("--l3", type=int, default=None, help="value: L3 hidden size for legacy float trunk (default 64, max 128)")
     ap.add_argument("--int8-trunk", action="store_true", help="value: use FS6 batched INT8 residual trunk")
     ap.add_argument("--res-blocks", type=int, default=2, help="value (FS6): number of 2-layer INT8 residual blocks (0..4)")
+    ap.add_argument("--spatial-trunk", action="store_true", help="value: use FS7 81-square INT8 Spatial Token-Mixer trunk")
+    ap.add_argument("--sp-channels", type=int, default=48, help="value (FS7): spatial mixer channel width C (multiple of 16)")
+    ap.add_argument("--sp-blocks", type=int, default=3, help="value (FS7): number of spatial mixer blocks (1..4)")
+    ap.add_argument("--fuse-h", type=int, default=128, help="value (FS7): fusion hidden width (multiple of 16)")
     ap.add_argument("--use-l2-skip", action="store_true", help="value: enable L2->L4 residual skip connection")
     ap.add_argument("--policy-h1", type=int, default=0, help="policy (MB4): 2-layer INT8 trunk H1 width (e.g. 512; 0 = legacy 1-layer)")
     ap.add_argument("--policy-h2", type=int, default=0, help="policy (MB4): 2-layer INT8 trunk H2 width (e.g. 256; 0 = legacy 1-layer)")
@@ -136,13 +140,18 @@ def main():
     see = not args.no_see
     qat = not args.no_qat
     l1 = args.l1 or (1024 if args.net == "value" else 4096)
-    l2 = args.l2 or (256 if (args.net == "value" and args.int8_trunk) else jhbr5.VALUE_L2)
-    l3 = args.res_blocks if (args.net == "value" and args.int8_trunk) else (args.l3 or jhbr5.VALUE_L3)
+    l2 = args.l2 or (128 if (args.net == "value" and args.spatial_trunk) else (256 if (args.net == "value" and args.int8_trunk) else jhbr5.VALUE_L2))
+    l3 = args.fuse_h if (args.net == "value" and args.spatial_trunk) else (args.res_blocks if (args.net == "value" and args.int8_trunk) else (args.l3 or jhbr5.VALUE_L3))
 
     if args.net == "value":
-        model = ValueNet(l1, factorise=not args.no_factoriser, use_mlh=args.use_mlh,
-                         l2=l2, l3=l3, use_l2_skip=args.use_l2_skip,
-                         int8_trunk=args.int8_trunk, num_res_blocks=args.res_blocks, qat=qat)
+        if args.spatial_trunk:
+            model = FS7SpatialValueNet(l1=l1, sparse_dim=l2, sp_channels=args.sp_channels,
+                                       sp_blocks=args.sp_blocks, fuse_h=args.fuse_h,
+                                       factorise=not args.no_factoriser, use_mlh=args.use_mlh, qat=qat)
+        else:
+            model = ValueNet(l1, factorise=not args.no_factoriser, use_mlh=args.use_mlh,
+                             l2=l2, l3=l3, use_l2_skip=args.use_l2_skip,
+                             int8_trunk=args.int8_trunk, num_res_blocks=args.res_blocks, qat=qat)
     else:
         model = PolicyNet(l1, see=see, factorise=not args.no_factoriser,
                           h1=args.policy_h1, h2=args.policy_h2,
@@ -165,8 +174,10 @@ def main():
                         persistent_workers=args.workers > 0)
     arch_desc = (
         f"l1={l1} l2={l2} "
-        + (f"fs6_res={args.res_blocks} qat={qat}" if args.int8_trunk else f"l3={l3}")
-        + f" l2_skip={bool(args.use_l2_skip)}"
+        + (f"fs7_spC={args.sp_channels} spBlk={args.sp_blocks} fh={args.fuse_h} qat={qat}"
+           if args.spatial_trunk
+           else (f"fs6_res={args.res_blocks} qat={qat}" if args.int8_trunk else f"l3={l3}"))
+        + f" l2_skip={bool(args.use_l2_skip or args.spatial_trunk)}"
         if args.net == "value"
         else (f"l1={l1} mb4_h1={args.policy_h1} h2={args.policy_h2} feats={args.use_move_feats} qat={qat}"
               if args.policy_h1 > 0 and args.policy_h2 > 0 else f"l1={l1} legacy_1layer")
@@ -176,10 +187,16 @@ def main():
           f"device={device} bf16={use_amp} shards={len(ds.paths)} feature_set_id={jhbr5.feature_set_id()}")
 
     def save(tag):
-        ck = {"net": args.net, "l1": l1, "l2": l2 if args.net == "value" else 0,
+        ck = {"net": "fs7_spatial" if (args.net == "value" and args.spatial_trunk) else args.net,
+              "l1": l1, "l2": l2 if args.net == "value" else 0,
               "l3": l3 if args.net == "value" else 0,
-              "int8_trunk": bool(args.int8_trunk and args.net == "value"),
-              "num_res_blocks": args.res_blocks if (args.int8_trunk and args.net == "value") else 0,
+              "int8_trunk": bool(args.int8_trunk and not args.spatial_trunk and args.net == "value"),
+              "num_res_blocks": args.res_blocks if (args.int8_trunk and not args.spatial_trunk and args.net == "value") else 0,
+              "spatial_trunk": bool(args.spatial_trunk and args.net == "value"),
+              "sparse_dim": l2 if (args.spatial_trunk and args.net == "value") else 0,
+              "sp_channels": args.sp_channels if (args.spatial_trunk and args.net == "value") else 0,
+              "sp_blocks": args.sp_blocks if (args.spatial_trunk and args.net == "value") else 0,
+              "fuse_h": args.fuse_h if (args.spatial_trunk and args.net == "value") else 0,
               "policy_h1": args.policy_h1 if args.net == "policy" else 0,
               "policy_h2": args.policy_h2 if args.net == "policy" else 0,
               "use_move_feats": bool(args.use_move_feats and args.net == "policy"),

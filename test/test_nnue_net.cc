@@ -282,6 +282,84 @@ int main(int argc, char** argv) {
     std::remove(p4.c_str());
   }
 
+  // 6. FS7 81-square Spatial Token-Mixer ValueNet.
+  {
+    const std::string v7 = tmp + "/jhbr5_test_value_fs7.nn";
+    const std::string p5 = tmp + "/jhbr5_test_policy_fs7.nn";
+    if (!nnue::WriteRandomValueNetFS7(v7, 256, 64, 48, 3, 64, 19, &err, true, true) ||
+        !nnue::WriteRandomPolicyNet(p5, 512, true, 19, &err)) {
+      std::printf("FAIL write fs7 net: %s\n", err.c_str());
+      return 1;
+    }
+    nnue::NetworkSet nets7;
+    if (!nets7.Load(v7, p5, &err)) {
+      std::printf("FAIL load fs7 net: %s\n", err.c_str());
+      return 1;
+    }
+    if (!nets7.value.is_spatial_trunk() || nets7.value.is_int8_trunk() ||
+        nets7.value.sp_channels() != 48 || nets7.value.sp_blocks() != 3 ||
+        nets7.value.fuse_h() != 64 || !nets7.value.has_l2_skip() ||
+        !nets7.value.has_mlh()) {
+      Fail("fs7 metadata");
+    }
+
+    // 6a. Scalar vs ISA bit-exact parity (WDL + MLH).
+    std::vector<nnue::Wdl> ref7;
+    for (const ShogiBoard& b : boards) {
+      simd::force_scalar = true;
+      nnue::Evaluator es(nets7);
+      const nnue::Wdl ws = es.Evaluate(b);
+      simd::force_scalar = false;
+      nnue::Evaluator ev(nets7);
+      const nnue::Wdl wv = ev.Evaluate(b);
+      if (!SameWdl(ws, wv) || ws.moves_left != wv.moves_left) {
+        Fail("fs7 scalar/isa wdl", b.ToSfen());
+      }
+      const float sum = wv.win + wv.draw + wv.loss;
+      if (!(std::fabs(sum - 1.0f) < 1e-5f) || wv.win < 0 || wv.draw < 0 || wv.loss < 0) {
+        Fail("fs7 wdl distribution", b.ToSfen());
+      }
+      ref7.push_back(wv);
+    }
+
+    // 6b. EvaluateBatch == single Evaluate bit-exact.
+    {
+      const int n = std::min(16, static_cast<int>(boards.size()));
+      std::vector<nnue::Wdl> batch_out(n);
+      nnue::Evaluator ev(nets7);
+      ev.EvaluateBatch(boards.data(), n, batch_out.data());
+      for (int i = 0; i < n; ++i) {
+        if (!SameWdl(batch_out[i], ref7[i]) ||
+            batch_out[i].moves_left != ref7[i].moves_left) {
+          Fail("fs7 EvaluateBatch == Evaluate", boards[i].ToSfen());
+        }
+      }
+    }
+
+    // 6c. Finny cache along random walks == fresh evaluation for FS7.
+    {
+      nnue::Evaluator cached(nets7);
+      Rng rng{23};
+      for (size_t bi = 0; bi < std::min<size_t>(boards.size(), 16); ++bi) {
+        ShogiBoard b = boards[bi];
+        for (int ply = 0; ply < 8; ++ply) {
+          const nnue::Wdl wc = cached.Evaluate(b);
+          nnue::Evaluator fresh(nets7);
+          const nnue::Wdl wf = fresh.Evaluate(b);
+          if (!SameWdl(wc, wf) || wc.moves_left != wf.moves_left) {
+            Fail("fs7 finny == scratch", b.ToSfen());
+          }
+          MoveList moves = b.GenerateLegalMoves();
+          if (moves.empty()) break;
+          b.DoMove(moves[static_cast<int>(rng.Next() % moves.size())]);
+        }
+      }
+    }
+
+    std::remove(v7.c_str());
+    std::remove(p5.c_str());
+  }
+
   std::printf("test_nnue_net backend=%s: %zu positions, %s\n", simd::BackendName(), boards.size(),
               failures ? "FAILED" : "ok");
   return failures ? 1 : 0;

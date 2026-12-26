@@ -48,7 +48,8 @@ int main(int argc, char** argv) {
   std::string vpath, ppath;
   int l1 = 1024, l1p = 4096, walk = 8, batch = 1;
   int l2 = 256, res = 2, h1 = 512, h2 = 256;
-  bool fs6 = false, mb4 = false;
+  int sp_c = 48, sp_blocks = 3, fuse_h = 128;
+  bool fs6 = false, fs7 = false, mb4 = false;
   double secs = 3.0;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--value") && i + 1 < argc) vpath = argv[++i];
@@ -57,9 +58,13 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--l1p") && i + 1 < argc) l1p = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--l2") && i + 1 < argc) l2 = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--res") && i + 1 < argc) res = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--sp-c") && i + 1 < argc) sp_c = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--sp-blocks") && i + 1 < argc) sp_blocks = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--fuse-h") && i + 1 < argc) fuse_h = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--h1") && i + 1 < argc) h1 = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--h2") && i + 1 < argc) h2 = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--fs6")) fs6 = true;
+    else if (!std::strcmp(argv[i], "--fs7")) fs7 = true;
     else if (!std::strcmp(argv[i], "--mb4")) mb4 = true;
     else if (!std::strcmp(argv[i], "--batch") && i + 1 < argc) batch = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--walk") && i + 1 < argc) walk = std::atoi(argv[++i]);
@@ -71,11 +76,12 @@ int main(int argc, char** argv) {
   if (vpath.empty()) {
     vpath = "/tmp/jhbr5_bench_value.nn";
     ppath = "/tmp/jhbr5_bench_policy.nn";
-    std::printf("generating random nets l1=%d l1p=%d fs6=%d mb4=%d ...\n",
-                l1, l1p, fs6 ? 1 : 0, mb4 ? 1 : 0);
-    const bool vok = fs6
-        ? nnue::WriteRandomValueNetFS6(vpath, l1, l2, res, 1, &err, true, true)
-        : nnue::WriteRandomValueNet(vpath, l1, 1, &err);
+    std::printf("generating random nets l1=%d l1p=%d fs6=%d fs7=%d mb4=%d ...\n",
+                l1, l1p, fs6 ? 1 : 0, fs7 ? 1 : 0, mb4 ? 1 : 0);
+    const bool vok = fs7
+        ? nnue::WriteRandomValueNetFS7(vpath, l1, l2 == 256 ? 128 : l2, sp_c, sp_blocks, fuse_h, 1, &err, true, true)
+        : (fs6 ? nnue::WriteRandomValueNetFS6(vpath, l1, l2, res, 1, &err, true, true)
+               : nnue::WriteRandomValueNet(vpath, l1, 1, &err));
     const bool pok = mb4
         ? nnue::WriteRandomPolicyNetMB4(ppath, l1p, h1, h2, true, true, 1, &err)
         : nnue::WriteRandomPolicyNet(ppath, l1p, true, 1, &err);
@@ -89,11 +95,12 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "%s\n", err.c_str());
     return 1;
   }
-  std::printf("backend=%s value l1=%d int8=%d l2=%d res=%d policy l1=%d deep=%d h1=%d h2=%d rows=%d batch=%d\n",
+  std::printf("backend=%s value l1=%d int8=%d spatial=%d l2=%d res=%d sp_c=%d sp_blk=%d fuse_h=%d policy l1=%d deep=%d h1=%d h2=%d rows=%d batch=%d\n",
               simd::BackendName(), nets.value.l1(), nets.value.is_int8_trunk() ? 1 : 0,
-              nets.value.l2(), nets.value.num_res_blocks(), nets.policy.l1(),
-              nets.policy.is_deep_trunk() ? 1 : 0, nets.policy.h1(), nets.policy.h2(),
-              nets.policy.num_rows(), batch);
+              nets.value.is_spatial_trunk() ? 1 : 0, nets.value.l2(), nets.value.num_res_blocks(),
+              nets.value.sp_channels(), nets.value.sp_blocks(), nets.value.fuse_h(),
+              nets.policy.l1(), nets.policy.is_deep_trunk() ? 1 : 0, nets.policy.h1(),
+              nets.policy.h2(), nets.policy.num_rows(), batch);
 
   std::vector<ShogiBoard> boards;
   {

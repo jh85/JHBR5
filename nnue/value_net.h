@@ -27,6 +27,10 @@ class ValueNet {
   bool has_mlh() const { return has_mlh_; }
   bool is_int8_trunk() const { return int8_trunk_; }
   int num_res_blocks() const { return num_res_blocks_; }
+  bool is_spatial_trunk() const { return spatial_trunk_; }
+  int sp_channels() const { return sp_channels_; }
+  int sp_blocks() const { return sp_blocks_; }
+  int fuse_h() const { return fuse_h_; }
 
   const int8_t* a_w = nullptr;      // [kGroupAInputs][l1]
   const int16_t* a_b = nullptr;     // [l1]
@@ -70,7 +74,35 @@ class ValueNet {
                : nullptr;
   }
 
-  const float* l4_w = nullptr;      // [kValueStacks][3][l3 or l2]
+  // FS7 81-square Spatial Token-Mixer tensors:
+  const int16_t* sp_sq_emb = nullptr;                      // [kSpatialSqTokens][sp_channels]
+  const int16_t* sp_pos_emb = nullptr;                     // [kSpatialTokens][sp_channels]
+  const int16_t* sp_hand_emb = nullptr;                    // [kHandSlots][sp_channels]
+  const int16_t* sp_ctx_emb = nullptr;                     // [kSpatialCtxInputs][sp_channels]
+  const int8_t* sp_tok_w[kMaxSpatialBlocks]{};             // [81][81] (unpadded in file)
+  const int32_t* sp_tok_b[kMaxSpatialBlocks]{};            // [81]
+  const int8_t* sp_dw_w[kMaxSpatialBlocks]{};              // [sp_channels][9]
+  const int32_t* sp_dw_b[kMaxSpatialBlocks]{};             // [sp_channels]
+  const int8_t* sp_ch1_w[kMaxSpatialBlocks]{};             // [2*sp_channels][sp_channels]
+  const int32_t* sp_ch1_b[kMaxSpatialBlocks]{};            // [2*sp_channels]
+  const int8_t* sp_ch2_w[kMaxSpatialBlocks]{};             // [sp_channels][2*sp_channels]
+  const int32_t* sp_ch2_b[kMaxSpatialBlocks]{};            // [sp_channels]
+  const int8_t* fuse_w = nullptr;                          // [kValueStacks][fuse_h][l2 + 4*sp_channels]
+  const int32_t* fuse_b = nullptr;                         // [kValueStacks][fuse_h]
+  const int8_t* sp_tok_w_pad(int b) const { return sp_tok_w_pad_[b].data(); }
+  const int8_t* sp_tok_w_packed(int b) const { return sp_tok_w_packed_[b].data(); }
+  const int8_t* sp_ch1_w_packed(int b) const { return sp_ch1_w_packed_[b].data(); }
+  const int8_t* sp_ch2_w_packed(int b) const { return sp_ch2_w_packed_[b].data(); }
+  const int8_t* fuse_w_packed(int stack) const {
+    return fuse_w_packed_.data() + static_cast<size_t>(stack) * fuse_packed_stride_;
+  }
+  const int8_t* fuse_w_sparse(int stack) const {
+    return fuse_sparse_stride_
+               ? (fuse_w_sparse_.data() + static_cast<size_t>(stack) * fuse_sparse_stride_)
+               : nullptr;
+  }
+
+  const float* l4_w = nullptr;      // [kValueStacks][3][l3 or l2 or fuse_h]
   const float* l4_b = nullptr;      // [kValueStacks][3]
   const float* l2_skip_w = nullptr; // optional [kValueStacks][3][l2]
   const float* mlh_w = nullptr;     // optional [kValueStacks][1][l3 or l2]
@@ -88,16 +120,28 @@ class ValueNet {
   bool has_mlh_ = false;
   bool int8_trunk_ = false;
   int num_res_blocks_ = 0;
+  bool spatial_trunk_ = false;
+  int sp_channels_ = 0;
+  int sp_blocks_ = 0;
+  int fuse_h_ = 0;
   size_t l2_packed_stride_ = 0;
   size_t res_packed_stride_ = 0;
   size_t l2_sparse_stride_ = 0;
   size_t res_sparse_stride_ = 0;
+  size_t fuse_packed_stride_ = 0;
+  size_t fuse_sparse_stride_ = 0;
   AlignedBuffer<int8_t> l2_w_packed_;
   AlignedBuffer<int8_t> res_w1_packed_[kMaxValueResBlocks];
   AlignedBuffer<int8_t> res_w2_packed_[kMaxValueResBlocks];
   AlignedBuffer<int8_t> l2_w_sparse_;
   AlignedBuffer<int8_t> res_w1_sparse_[kMaxValueResBlocks];
   AlignedBuffer<int8_t> res_w2_sparse_[kMaxValueResBlocks];
+  AlignedBuffer<int8_t> sp_tok_w_pad_[kMaxSpatialBlocks];
+  AlignedBuffer<int8_t> sp_tok_w_packed_[kMaxSpatialBlocks];
+  AlignedBuffer<int8_t> sp_ch1_w_packed_[kMaxSpatialBlocks];
+  AlignedBuffer<int8_t> sp_ch2_w_packed_[kMaxSpatialBlocks];
+  AlignedBuffer<int8_t> fuse_w_packed_;
+  AlignedBuffer<int8_t> fuse_w_sparse_;
 };
 
 // Per-thread state: finny caches for the two frames plus work buffers.
@@ -118,6 +162,7 @@ class ValueScratch {
 
  private:
   const int16_t* RefreshFrame(const ShogiBoard& board, Color p);
+  Wdl EvaluateSpatial(const ShogiBoard& board);
 
   const ValueNet* net_;
   int l1_;
@@ -132,6 +177,17 @@ class ValueScratch {
   AlignedBuffer<int8_t> batch_h_;       // [kMaxEvalBatch][l2]
   AlignedBuffer<int8_t> batch_mid_;     // [kMaxEvalBatch][l2]
   AlignedBuffer<int32_t> batch_acc_;    // [kMaxEvalBatch][l2]
+  // FS7 spatial mixer scratch buffers (allocated only when net_->is_spatial_trunk()):
+  AlignedBuffer<int8_t> sp_act_;        // [3 * l1 / 2]
+  AlignedBuffer<int8_t> sp_sfeat_;      // [l2]
+  AlignedBuffer<int8_t> sp_x_;          // [81 * C]
+  AlignedBuffer<int8_t> sp_h_;          // [81 * C]
+  AlignedBuffer<int8_t> sp_xt_;         // [C * 96]
+  AlignedBuffer<int8_t> sp_mid_;        // [81 * 2 * C]
+  AlignedBuffer<int32_t> sp_acc_;       // [max(C * 96, 81 * 2 * C, l2, fuse_h)]
+  AlignedBuffer<int8_t> sp_fused_;      // [l2 + 4 * C]
+  AlignedBuffer<int8_t> sp_fh_;         // [fuse_h]
+  FeatureList<kMaxActivePolicy> sp_p_feats_;
   FeatureList<128> adds_, subs_;
   FeatureList<kMaxActiveB> feats_b_;
   uint64_t rows_a_ = 0, rows_b_ = 0, evals_ = 0;

@@ -245,6 +245,16 @@ constexpr int kPolicyMoveFeats = 24;
 constexpr int kMaxPolicyH1 = 1024;
 constexpr int kMaxPolicyH2 = 512;
 
+// FS7 81-square INT8 Spatial Token-Mixer ValueNet constants.
+constexpr int kSpatialEmbQ = 1024;        // 8 * kQA (shift = 3)
+constexpr int kSpatialEmbShift = 3;
+constexpr int kSpatialTokens = 81;
+constexpr int kSpatialTokensPad = 96;     // padded to multiple of 16 for GemmI8I8
+constexpr int kSpatialSqTokens = 113;     // 28 piece_ids x 4 atk/def flags + 1 empty
+constexpr int kSpatialCtxInputs = kPolicyInputs - kPolicyOwnKingLocalOff;  // 2293
+constexpr int kMaxSpatialChannels = 128;
+constexpr int kMaxSpatialBlocks = 4;
+
 enum class EkMode : uint8_t {
   kNone = 0,       // Legacy FS3 (266,772 Group B inputs, HalfKP)
   kFs4All = 1,     // Legacy FS4 (266,860 Group B inputs, ungated EK, HalfKP)

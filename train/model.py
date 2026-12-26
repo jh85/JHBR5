@@ -351,6 +351,317 @@ class ValueNet(nn.Module):
         return w, b
 
 
+_BOARD_SLOTS = jhbr5.NUM_SLOTS - 76       # 2268 = 2 * 14 * 81
+_POLICY_BOARD_END = _BOARD_SLOTS * 4      # 9072
+_POLICY_HAND_END = _POLICY_BOARD_END + 76 # 9148
+
+
+class SpatialMixerBlock(nn.Module):
+    """INT8-quantizable 81-square Spatial Token-Mixer + 3x3 Local Conv + Channel-Mixer."""
+
+    def __init__(self, channels=48, expand=2):
+        super().__init__()
+        self.channels = channels
+        self.hidden = channels * expand
+        self.tok_lin = nn.Linear(81, 81)
+        self.dw_conv = nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels)
+        self.ch1 = nn.Linear(channels, self.hidden)
+        self.ch2 = nn.Linear(self.hidden, channels)
+        nn.init.normal_(self.tok_lin.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.tok_lin.bias)
+        nn.init.normal_(self.dw_conv.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.dw_conv.bias)
+        nn.init.normal_(self.ch2.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.ch2.bias)
+
+    def forward(self, x, qat=True):
+        B, S, C = x.shape
+        wt = fq_weight(self.tok_lin.weight) if qat else self.tok_lin.weight
+        xt = F.linear(x.transpose(1, 2), wt, self.tok_lin.bias).transpose(1, 2)
+        wd = fq_weight(self.dw_conv.weight) if qat else self.dw_conv.weight
+        xd = F.conv2d(x.transpose(1, 2).reshape(B, C, 9, 9), wd, self.dw_conv.bias, padding=1, groups=C)
+        xd = xd.reshape(B, C, 81).transpose(1, 2)
+        h = fq_res_crelu(x, xt + xd, qat=qat)
+
+        w1 = fq_weight(self.ch1.weight) if qat else self.ch1.weight
+        mid = fq_screlu(F.linear(h, w1, self.ch1.bias), qat=qat)
+        w2 = fq_weight(self.ch2.weight) if qat else self.ch2.weight
+        delta = F.linear(mid, w2, self.ch2.bias)
+        return fq_res_crelu(h, delta, qat=qat)
+
+    @torch.no_grad()
+    def clip_weights(self):
+        self.tok_lin.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+        self.dw_conv.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+        self.ch1.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+        self.ch2.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+
+    @torch.no_grad()
+    def folded(self):
+        return (
+            self.tok_lin.weight.detach().clamp(-DENSE_W_CLIP, DENSE_W_CLIP),
+            self.tok_lin.bias.detach(),
+            self.dw_conv.weight.detach().reshape(self.channels, 9).clamp(-DENSE_W_CLIP, DENSE_W_CLIP),
+            self.dw_conv.bias.detach(),
+            self.ch1.weight.detach().clamp(-DENSE_W_CLIP, DENSE_W_CLIP),
+            self.ch1.bias.detach(),
+            self.ch2.weight.detach().clamp(-DENSE_W_CLIP, DENSE_W_CLIP),
+            self.ch2.bias.detach(),
+        )
+
+
+class FS7SpatialValueNet(nn.Module):
+    """FS7 Hybrid ValueNet: Lean HalfKA+GroupB (L1=1024) + 81-square INT8 Spatial Token-Mixer."""
+
+    def __init__(self, l1=1024, sparse_dim=128, sp_channels=48, sp_blocks=3,
+                 fuse_h=128, factorise=True, use_mlh=True, qat=True,
+                 group_b_inputs=None):
+        super().__init__()
+        self.l1 = l1
+        self.sparse_dim = sparse_dim
+        self.l2 = sparse_dim
+        self.sp_channels = sp_channels
+        self.sp_blocks_n = sp_blocks
+        self.fuse_h = fuse_h
+        self.l3 = fuse_h
+        self.spatial_trunk = True
+        self.int8_trunk = False
+        self.factorise = factorise
+        self.use_mlh = use_mlh
+        self.use_l2_skip = True
+        self.qat = qat
+        self.num_stacks = jhbr5.VALUE_STACKS
+        self.group_b_inputs = group_b_inputs or jhbr5.GROUP_B_INPUTS
+
+        self.a = SparseGroup(jhbr5.GROUP_A_INPUTS, l1, 39)
+        self.b = SparseGroup(self.group_b_inputs, l1, 136)
+        self.p = nn.EmbeddingBag(jhbr5.NUM_SLOTS, l1, mode="sum", include_last_offset=True) if factorise else None
+        self.kp = nn.EmbeddingBag(jhbr5.KPREL_INPUTS, l1, mode="sum", include_last_offset=True,
+                                  padding_idx=jhbr5.KPREL_INPUTS - 1) if factorise else None
+        if self.p is not None:
+            nn.init.zeros_(self.p.weight)
+            nn.init.zeros_(self.kp.weight)
+        self.pst = nn.EmbeddingBag(jhbr5.NUM_SLOTS, 3, mode="sum", include_last_offset=True)
+        nn.init.zeros_(self.pst.weight)
+
+        half3 = 3 * l1 // 2
+        S = self.num_stacks
+        self.sp_proj_shared = nn.Linear(half3, sparse_dim)
+        self.sp_proj_delta_w = nn.Parameter(torch.zeros(S, sparse_dim, half3))
+        self.sp_proj_delta_b = nn.Parameter(torch.zeros(S, sparse_dim))
+
+        self.sq_emb = nn.Embedding(113, sp_channels)
+        self.pos_emb = nn.Parameter(torch.zeros(1, 81, sp_channels))
+        self.hand_emb = nn.EmbeddingBag(76, sp_channels, mode="sum", include_last_offset=True)
+        self.ctx_inputs = jhbr5.POLICY_INPUTS - _POLICY_HAND_END
+        self.ctx_emb = nn.EmbeddingBag(self.ctx_inputs, sp_channels, mode="sum", include_last_offset=True)
+        nn.init.normal_(self.sq_emb.weight, mean=0.0, std=0.1)
+        nn.init.normal_(self.pos_emb, mean=0.0, std=0.05)
+        nn.init.normal_(self.hand_emb.weight, mean=0.0, std=0.05)
+        nn.init.normal_(self.ctx_emb.weight, mean=0.0, std=0.02)
+
+        self.blocks = nn.ModuleList([SpatialMixerBlock(sp_channels, expand=2) for _ in range(sp_blocks)])
+
+        fuse_in = sparse_dim + 4 * sp_channels
+        self.fuse_shared = nn.Linear(fuse_in, fuse_h)
+        self.fuse_delta_w = nn.Parameter(torch.zeros(S, fuse_h, fuse_in))
+        self.fuse_delta_b = nn.Parameter(torch.zeros(S, fuse_h))
+
+        self.l4_shared = nn.Linear(fuse_h, 3)
+        self.l4_delta_w = nn.Parameter(torch.zeros(S, 3, fuse_h))
+        self.l4_delta_b = nn.Parameter(torch.zeros(S, 3))
+
+        self.skip_shared = nn.Linear(sparse_dim, 3, bias=False)
+        self.skip_delta_w = nn.Parameter(torch.zeros(S, 3, sparse_dim))
+        nn.init.zeros_(self.skip_shared.weight)
+
+        if use_mlh:
+            self.mlh_shared = nn.Linear(fuse_h, 1)
+            self.mlh_delta_w = nn.Parameter(torch.zeros(S, 1, fuse_h))
+            self.mlh_delta_b = nn.Parameter(torch.zeros(S, 1))
+            nn.init.constant_(self.mlh_shared.bias, 0.60)
+        else:
+            self.mlh_shared = None
+            self.mlh_delta_w = None
+            self.mlh_delta_b = None
+
+    def _build_spatial_grid(self, p_idx, p_off, B):
+        device = p_idx.device
+        counts = p_off[1:] - p_off[:-1]
+        seg = torch.repeat_interleave(torch.arange(B, device=device), counts)
+
+        m_board = p_idx < _POLICY_BOARD_END
+        bp = p_idx[m_board]
+        bseg = seg[m_board]
+        flags = bp // _BOARD_SLOTS
+        rem = bp % _BOARD_SLOTS
+        piece_id = rem // 81
+        msq = rem % 81
+        tok_id = piece_id * 4 + flags
+
+        grid_ids = torch.full((B, 81), 112, dtype=torch.long, device=device)
+        grid_ids[bseg, msq] = tok_id
+
+        own_ksq = torch.zeros(B, dtype=torch.long, device=device)
+        opp_ksq = torch.zeros(B, dtype=torch.long, device=device)
+        m_ok = (piece_id == 0)
+        m_ek = (piece_id == 14)
+        if m_ok.any():
+            own_ksq[bseg[m_ok]] = msq[m_ok]
+        if m_ek.any():
+            opp_ksq[bseg[m_ek]] = msq[m_ek]
+
+        m_hand = (p_idx >= _POLICY_BOARD_END) & (p_idx < _POLICY_HAND_END)
+        h_idx = p_idx[m_hand] - _POLICY_BOARD_END
+        h_seg = seg[m_hand]
+        h_cnt = torch.zeros(B, dtype=torch.long, device=device)
+        h_cnt.index_add_(0, h_seg, torch.ones_like(h_seg))
+        h_off = torch.zeros(B + 1, dtype=torch.long, device=device)
+        h_off[1:] = h_cnt.cumsum(0)
+        hand_vec = self.hand_emb(h_idx, h_off)
+
+        m_ctx = p_idx >= _POLICY_HAND_END
+        c_idx = p_idx[m_ctx] - _POLICY_HAND_END
+        c_seg = seg[m_ctx]
+        c_cnt = torch.zeros(B, dtype=torch.long, device=device)
+        c_cnt.index_add_(0, c_seg, torch.ones_like(c_seg))
+        c_off = torch.zeros(B + 1, dtype=torch.long, device=device)
+        c_off[1:] = c_cnt.cumsum(0)
+        ctx_vec = self.ctx_emb(c_idx, c_off)
+
+        x = self.sq_emb(grid_ids) + self.pos_emb + (hand_vec + ctx_vec).unsqueeze(1)
+        x = fq_act(x) if self.qat else torch.clamp(x, 0.0, DENSE_ACT_MAX)
+        return x, own_ksq, opp_ksq
+
+    def group_a(self, idx, off, kp_idx=None):
+        acc = self.a(idx, off)
+        if self.p is not None:
+            acc = acc + self.p(idx % jhbr5.NUM_SLOTS, off)
+            if kp_idx is None:
+                kp_idx = torch.from_numpy(jhbr5.kprel_index(idx.cpu().numpy())).to(idx.device)
+            acc = acc + self.kp(kp_idx, off)
+        return acc
+
+    def forward_with_mlh(self, batch):
+        acc_us = self.group_a(batch["a_us_idx"], batch["a_us_off"], batch.get("a_us_kp"))
+        acc_them = self.group_a(batch["a_them_idx"], batch["a_them_off"], batch.get("a_them_kp"))
+        acc_b = self.b(batch["b_idx"], batch["b_off"])
+        h_sp = torch.cat([pairwise(acc_us), pairwise(acc_them), pairwise(acc_b)], dim=1)
+        if self.qat:
+            h_sp = fq_act(h_sp)
+
+        B = h_sp.shape[0]
+        S = self.num_stacks
+        v_bucket = batch["v_bucket"]
+        ar = torch.arange(B, device=h_sp.device)
+
+        ws = (self.sp_proj_shared.weight.unsqueeze(0) + self.sp_proj_delta_w).reshape(S * self.sparse_dim, h_sp.shape[1])
+        bs = (self.sp_proj_shared.bias.unsqueeze(0) + self.sp_proj_delta_b).reshape(S * self.sparse_dim)
+        if self.qat:
+            ws = fq_weight(ws)
+        s_feat = fq_screlu(F.linear(h_sp, ws, bs).view(B, S, self.sparse_dim)[ar, v_bucket], qat=self.qat)
+
+        x, own_ksq, opp_ksq = self._build_spatial_grid(batch["p_idx"], batch["p_off"], B)
+        for blk in self.blocks:
+            x = blk(x, qat=self.qat)
+
+        g_mean = x.mean(dim=1)
+        g_max = x.amax(dim=1)
+        k_own = x[ar, own_ksq]
+        k_opp = x[ar, opp_ksq]
+        if self.qat:
+            g_mean = fq_act(g_mean)
+
+        fused_in = torch.cat([s_feat, g_mean, g_max, k_own, k_opp], dim=1)
+        wf = (self.fuse_shared.weight.unsqueeze(0) + self.fuse_delta_w).reshape(S * self.fuse_h, fused_in.shape[1])
+        bf = (self.fuse_shared.bias.unsqueeze(0) + self.fuse_delta_b).reshape(S * self.fuse_h)
+        if self.qat:
+            wf = fq_weight(wf)
+        fh = fq_screlu(F.linear(fused_in, wf, bf).view(B, S, self.fuse_h)[ar, v_bucket], qat=self.qat)
+
+        w4 = (self.l4_shared.weight.unsqueeze(0) + self.l4_delta_w).reshape(S * 3, self.fuse_h)
+        b4 = (self.l4_shared.bias.unsqueeze(0) + self.l4_delta_b).reshape(S * 3)
+        z = F.linear(fh, w4, b4).view(B, S, 3)[ar, v_bucket]
+
+        wsk = (self.skip_shared.weight.unsqueeze(0) + self.skip_delta_w).reshape(S * 3, self.sparse_dim)
+        z = z + F.linear(s_feat, wsk).view(B, S, 3)[ar, v_bucket]
+        z = z + self.pst(batch["b_slot_idx"], batch["b_slot_off"])
+
+        mlh = None
+        if self.mlh_shared is not None:
+            wm = (self.mlh_shared.weight.unsqueeze(0) + self.mlh_delta_w).reshape(S, self.fuse_h)
+            bm = (self.mlh_shared.bias.unsqueeze(0) + self.mlh_delta_b).reshape(S)
+            mlh = F.linear(fh, wm, bm)[ar, v_bucket].float()
+        return z.float(), mlh
+
+    def forward(self, batch):
+        z, _ = self.forward_with_mlh(batch)
+        return z
+
+    @torch.no_grad()
+    def clip_weights(self):
+        self.a.emb.weight.clamp_(-QA_CLIP, QA_CLIP)
+        self.b.emb.weight.clamp_(-QA_CLIP, QA_CLIP)
+        if self.p is not None:
+            self.p.weight.clamp_(-QA_CLIP / 2, QA_CLIP / 2)
+            self.kp.weight.clamp_(-QA_CLIP / 2, QA_CLIP / 2)
+        self.a.bias.clamp_(-BIAS_CLIP, BIAS_CLIP)
+        self.b.bias.clamp_(-BIAS_CLIP, BIAS_CLIP)
+        self.pst.weight.clamp_(-PST_CLIP, PST_CLIP)
+        self.sp_proj_shared.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+        self.sp_proj_delta_w.clamp_(-DENSE_W_CLIP / 2, DENSE_W_CLIP / 2)
+        self.fuse_shared.weight.clamp_(-DENSE_W_CLIP, DENSE_W_CLIP)
+        self.fuse_delta_w.clamp_(-DENSE_W_CLIP / 2, DENSE_W_CLIP / 2)
+        for blk in self.blocks:
+            blk.clip_weights()
+
+    @torch.no_grad()
+    def folded_a_weight(self):
+        w = self.a.emb.weight.detach().clone()
+        if self.p is not None:
+            w = (w.view(jhbr5.KING_BUCKETS, jhbr5.NUM_SLOTS, self.l1) + self.p.weight.detach()[None]).reshape(-1, self.l1)
+            kp_idx = torch.from_numpy(jhbr5.kprel_index(np.arange(jhbr5.GROUP_A_INPUTS, dtype=np.int64)))
+            kp = self.kp.weight.detach()
+            for start in range(0, w.shape[0], 16384):
+                sl = slice(start, min(start + 16384, w.shape[0]))
+                w[sl] += kp[kp_idx[sl].to(kp.device)].to(w.device)
+        return w.clamp(-QA_CLIP, QA_CLIP)
+
+    @torch.no_grad()
+    def folded_l2(self):
+        w = (self.sp_proj_shared.weight.detach().unsqueeze(0) + self.sp_proj_delta_w.detach()).clamp(-DENSE_W_CLIP, DENSE_W_CLIP)
+        b = self.sp_proj_shared.bias.detach().unsqueeze(0) + self.sp_proj_delta_b.detach()
+        return w, b
+
+    @torch.no_grad()
+    def folded_fuse(self):
+        w = (self.fuse_shared.weight.detach().unsqueeze(0) + self.fuse_delta_w.detach()).clamp(-DENSE_W_CLIP, DENSE_W_CLIP)
+        b = self.fuse_shared.bias.detach().unsqueeze(0) + self.fuse_delta_b.detach()
+        return w, b
+
+    @torch.no_grad()
+    def folded_l4(self):
+        w = self.l4_shared.weight.detach().unsqueeze(0) + self.l4_delta_w.detach()
+        b = self.l4_shared.bias.detach().unsqueeze(0) + self.l4_delta_b.detach()
+        return w, b
+
+    @torch.no_grad()
+    def folded_l2_skip(self):
+        return self.skip_shared.weight.detach().unsqueeze(0) + self.skip_delta_w.detach()
+
+    @torch.no_grad()
+    def folded_mlh(self):
+        if self.mlh_shared is None:
+            return None, None
+        w = self.mlh_shared.weight.detach().unsqueeze(0) + self.mlh_delta_w.detach()
+        b = self.mlh_shared.bias.detach().unsqueeze(0) + self.mlh_delta_b.detach()
+        return w, b
+
+    @torch.no_grad()
+    def folded_spatial_block(self, b):
+        return self.blocks[b].folded()
+
+
 class PolicyNet(nn.Module):
     def __init__(self, l1=4096, see=True, factorise=True, sparse=False,
                  h1=0, h2=0, use_move_feats=False, qat=True):

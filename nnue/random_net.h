@@ -15,6 +15,10 @@ bool WriteRandomValueNet(const std::string& path, int l1, uint64_t seed,
 bool WriteRandomValueNetFS6(const std::string& path, int l1, int l2,
                             int num_res, uint64_t seed, std::string* err,
                             bool l2_skip = true, bool mlh = false);
+bool WriteRandomValueNetFS7(const std::string& path, int l1, int sparse_dim,
+                            int sp_channels, int sp_blocks, int fuse_h,
+                            uint64_t seed, std::string* err,
+                            bool l2_skip = true, bool mlh = true);
 bool WriteRandomPolicyNet(const std::string& path, int l1, bool see_doubling,
                           uint64_t seed, std::string* err);
 bool WriteRandomPolicyNetMB4(const std::string& path, int l1, int h1, int h2,

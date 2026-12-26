@@ -409,6 +409,9 @@ PYBIND11_MODULE(jhbr5, m) {
   m.attr("POLICY_MOVE_FEATS") = nnue::kPolicyMoveFeats;
   m.attr("MAX_POLICY_H1") = nnue::kMaxPolicyH1;
   m.attr("MAX_POLICY_H2") = nnue::kMaxPolicyH2;
+  m.attr("SPATIAL_EMB_Q") = nnue::kSpatialEmbQ;
+  m.attr("SPATIAL_EMB_SHIFT") = nnue::kSpatialEmbShift;
+  m.attr("SPATIAL_CTX_INPUTS") = nnue::kSpatialCtxInputs;
   m.attr("NET_KIND_VALUE") = nnue::kNetKindValue;
   m.attr("NET_KIND_POLICY") = nnue::kNetKindPolicy;
   m.attr("MAX_LEGAL_MOVES") = lczero::kMaxLegalMoves;

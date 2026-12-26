@@ -29,7 +29,7 @@ except ImportError as e:
     sys.exit(77)
 
 from export import export_policy, export_value  # noqa: E402
-from model import PolicyNet, ValueNet, pairwise  # noqa: E402
+from model import FS7SpatialValueNet, PolicyNet, ValueNet, pairwise  # noqa: E402
 from quantized import policy_forward_q, quantize_policy, quantize_value, value_forward_q  # noqa: E402
 
 torch.manual_seed(3)
@@ -225,4 +225,80 @@ os.remove(p4path)
 print(f"test_net_roundtrip (FS6/MB4): {len(sfens)} positions, qb={qb6}, engine vs integer reference: "
       f"wdl {max_wdl6:.2e} logit {max_logit6:.2e}; engine vs QAT model: wdl {max_wdl6_qat:.3e} "
       f"logit {max_logit6_qat:.3e}; {'FAILED' if fails else 'ok'}")
+
+# --- Third round-trip: FS7 81-square Spatial Token-Mixer ValueNet ---
+torch.manual_seed(29)
+value7 = FS7SpatialValueNet(l1=256, sparse_dim=64, sp_channels=48, sp_blocks=3,
+                            fuse_h=64, factorise=True, use_mlh=True, qat=True).eval()
+with torch.no_grad():
+    value7.p.weight.uniform_(-0.05, 0.05)
+    value7.kp.weight.uniform_(-0.05, 0.05)
+    value7.kp.weight[-1].zero_()
+    value7.pst.weight.uniform_(-0.4, 0.4)
+    value7.sp_proj_shared.weight.uniform_(-0.3, 0.3)
+    value7.sp_proj_delta_w.uniform_(-0.1, 0.1)
+    value7.sp_proj_delta_b.uniform_(-0.2, 0.2)
+    value7.sq_emb.weight.uniform_(-0.2, 0.6)
+    value7.pos_emb.uniform_(-0.1, 0.1)
+    value7.hand_emb.weight.uniform_(-0.05, 0.05)
+    value7.ctx_emb.weight.uniform_(-0.02, 0.02)
+    for blk in value7.blocks:
+        blk.tok_lin.weight.uniform_(-0.15, 0.15)
+        blk.tok_lin.bias.uniform_(-0.05, 0.05)
+        blk.dw_conv.weight.uniform_(-0.2, 0.2)
+        blk.dw_conv.bias.uniform_(-0.05, 0.05)
+        blk.ch1.weight.uniform_(-0.25, 0.25)
+        blk.ch1.bias.uniform_(-0.1, 0.1)
+        blk.ch2.weight.uniform_(-0.2, 0.2)
+        blk.ch2.bias.uniform_(-0.05, 0.05)
+    value7.fuse_shared.weight.uniform_(-0.25, 0.25)
+    value7.fuse_delta_w.uniform_(-0.08, 0.08)
+    value7.l4_delta_w.uniform_(-0.2, 0.2)
+    value7.skip_shared.weight.uniform_(-0.2, 0.2)
+    value7.skip_delta_w.uniform_(-0.1, 0.1)
+    value7.mlh_delta_w.uniform_(-0.1, 0.1)
+value7.clip_weights()
+
+v7path = os.path.join(args.tmp, "jhbr5_rt_value_fs7.nn")
+p7path = os.path.join(args.tmp, "jhbr5_rt_policy_fs7.nn")
+qb7 = export_value(value7, v7path, sfens)
+export_policy(policy, p7path)
+tv7 = quantize_value(value7, qb7)
+
+out7 = subprocess.run([args.eval, v7path, p7path, args.sfens], capture_output=True, text=True, check=True).stdout
+engine7 = {}
+cur = None
+for line in out7.splitlines():
+    tag = line.split()[0]
+    if tag == "S":
+        cur = line[2:]
+        engine7[cur] = {}
+    elif tag == "W":
+        engine7[cur]["wdl"] = np.array([float(x) for x in line.split()[1:]], dtype=np.float32)
+
+max_wdl7, max_wdl7_qat = 0.0, 0.0
+for sfen in sfens:
+    e = engine7[sfen]
+    a_us, a_them, b, b_slots, v_bucket = jhbr5.value_features(sfen)
+    p_idx = jhbr5.policy_features(sfen)
+    ref_wdl, _ = value_forward_q(tv7, qb7, a_us, a_them, b, b_slots, v_bucket, p_idx=p_idx)
+    d = float(np.abs(ref_wdl - e["wdl"]).max())
+    max_wdl7 = max(max_wdl7, d)
+    if d > 2e-5:
+        fails += 1
+        print(f"FAIL fs7 wdl {sfen}: engine {e['wdl']} ref {ref_wdl}")
+    with torch.no_grad():
+        batch = {"a_us_idx": torch.from_numpy(a_us), "a_us_off": torch.tensor([0, len(a_us)]),
+                 "a_them_idx": torch.from_numpy(a_them), "a_them_off": torch.tensor([0, len(a_them)]),
+                 "b_idx": torch.from_numpy(b), "b_off": torch.tensor([0, len(b)]),
+                 "b_slot_idx": torch.from_numpy(b_slots), "b_slot_off": torch.tensor([0, len(b_slots)]),
+                 "p_idx": torch.from_numpy(p_idx), "p_off": torch.tensor([0, len(p_idx)]),
+                 "v_bucket": torch.tensor([v_bucket], dtype=torch.long)}
+        fl = torch.softmax(value7(batch), dim=1)[0].numpy()
+    max_wdl7_qat = max(max_wdl7_qat, float(np.abs(fl - e["wdl"]).max()))
+
+os.remove(v7path)
+os.remove(p7path)
+print(f"test_net_roundtrip (FS7 spatial): {len(sfens)} positions, qb={qb7}, engine vs integer reference: "
+      f"wdl {max_wdl7:.2e}; engine vs QAT model: wdl {max_wdl7_qat:.3e}; {'FAILED' if fails else 'ok'}")
 sys.exit(1 if fails else 0)

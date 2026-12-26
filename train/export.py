@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 import jhbr5
-from model import PolicyNet, ValueNet
+from model import FS7SpatialValueNet, PolicyNet, ValueNet
 from quantized import calibrate_qb, quantize_policy, quantize_value
 
 DEFAULT_CALIB = [
@@ -24,9 +24,23 @@ DEFAULT_CALIB = [
 
 
 def load_checkpoint(path):
-    ck = torch.load(path, map_location="cpu")
+    ck = torch.load(path, map_location="cpu", weights_only=False)
     sd = ck["state_dict"]
-    if ck["net"] == "value":
+    if ck.get("net") == "fs7_spatial" or "sp_proj_shared.weight" in sd:
+        b_rows = sd["b.emb.weight"].shape[0]
+        l1 = ck.get("l1", sd["a.emb.weight"].shape[1])
+        sparse_dim = ck.get("sparse_dim", sd["sp_proj_shared.weight"].shape[0])
+        sp_channels = ck.get("sp_channels", sd["sq_emb.weight"].shape[1])
+        sp_blocks = ck.get("sp_blocks", sum(1 for k in sd if k.startswith("blocks.") and k.endswith(".tok_lin.weight")))
+        fuse_h = ck.get("fuse_h", sd["fuse_shared.weight"].shape[0])
+        use_mlh = ck.get("use_mlh", "mlh_shared.weight" in sd)
+        model = FS7SpatialValueNet(
+            l1=l1, sparse_dim=sparse_dim, sp_channels=sp_channels,
+            sp_blocks=sp_blocks, fuse_h=fuse_h,
+            factorise=ck.get("factorise", "p.weight" in sd),
+            use_mlh=use_mlh, qat=ck.get("qat", True), group_b_inputs=b_rows,
+        )
+    elif ck["net"] == "value":
         b_rows = sd["b.emb.weight"].shape[0]
         int8_trunk = ck.get("int8_trunk", "l3_shared.weight" not in sd)
         l2 = ck.get("l2", sd["l2_shared.weight"].shape[0])
@@ -54,6 +68,12 @@ def load_checkpoint(path):
 
 
 def export_value(model, out_path, calib_sfens, max_qb=1024):
+    if getattr(model, "spatial_trunk", False):
+        qb = jhbr5.DENSE_QW
+        t = quantize_value(model, qb)
+        jhbr5.write_net(out_path, jhbr5.NET_KIND_VALUE, [model.l1, model.l1, model.l1, model.num_stacks],
+                        model.sparse_dim, model.fuse_h, jhbr5.QA, qb, jhbr5.Q_PST, False, t)
+        return qb
     if getattr(model, "int8_trunk", False):
         qb = jhbr5.DENSE_QW
         t = quantize_value(model, qb)
@@ -88,13 +108,13 @@ def main():
     ap.add_argument("--max-qb", type=int, default=1024)
     args = ap.parse_args()
     ck, model = load_checkpoint(args.checkpoint)
-    if ck["net"] == "value":
+    if ck["net"] in ("value", "fs7_spatial"):
         sfens = DEFAULT_CALIB
         if args.calib_sfens:
             with open(args.calib_sfens) as f:
                 sfens = [l.split("\t")[0].strip() for l in f if l.strip()][:4096]
         qb = export_value(model, args.out, sfens, args.max_qb)
-        print(f"wrote {args.out}: value l1={model.l1} qb={qb}")
+        print(f"wrote {args.out}: {ck['net']} l1={model.l1} qb={qb}")
     else:
         export_policy(model, args.out)
         print(f"wrote {args.out}: policy l1={model.l1} see={model.see} rows={model.rows}")

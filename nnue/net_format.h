@@ -64,6 +64,7 @@ class NetFile {
 
   bool HasTensor(const char* name) const;
   bool HasTensor(const char* name, DType dtype) const;
+  bool TensorShape(const char* name, DType dtype, uint64_t shape[3]) const;
 
   // Returns the tensor payload or nullptr (with *err set) if the name, dtype
   // or shape do not match. `shape` entries of 0 are wildcards.
